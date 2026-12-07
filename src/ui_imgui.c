@@ -2,6 +2,7 @@
 #include "game_v141.h"
 #include "net.h"
 #include "upnp.h"
+#include "config.h"
 #include "hook.h"
 #include "coop_log.h"
 #include <windows.h>
@@ -65,10 +66,13 @@ static bool g_menu_open = false;
 static bool g_f2_was_down = false;
 static uint64_t g_render_frames = 0;
 
-// UI form state
-static char g_name_buf[COOP_NAME_LEN] = "Mario";
+// Persistent user settings & clean form buffers
+static CoopConfig g_cfg;
 static char g_port_buf[16] = "47910";
-static char g_join_buf[64] = "";
+static char g_join_buf[160] = "";
+static char g_ui_feedback[128] = "";
+static double g_ui_feedback_time = 0.0;
+static bool g_show_advanced = false;
 static bool g_has_saved_pos = false;
 static float g_saved_pos[3] = {0, 0, 0};
 
@@ -92,26 +96,71 @@ static uint8_t *get_settings(void) {
     return g_settings_ptr ? *g_settings_ptr : NULL;
 }
 
-static void copy_to_clipboard(const char *text) {
-    if (!text || !text[0]) return;
-    if (!OpenClipboard(NULL)) return;
+static void set_feedback(const char *msg) {
+    snprintf(g_ui_feedback, sizeof(g_ui_feedback), "%s", msg ? msg : "");
+    g_ui_feedback_time = net_now_sec();
+}
+
+static bool copy_to_clipboard(const char *text) {
+    if (!text || !text[0]) return false;
+    if (!OpenClipboard(NULL)) return false;
     EmptyClipboard();
     size_t len = strlen(text) + 1;
     HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, len);
+    bool ok = false;
     if (mem) {
         void *dst = GlobalLock(mem);
         if (dst) {
             memcpy(dst, text, len);
             GlobalUnlock(mem);
-            SetClipboardData(CF_TEXT, mem);
+            ok = (SetClipboardData(CF_TEXT, mem) != NULL);
         }
     }
     CloseClipboard();
+    return ok;
+}
+
+static bool read_from_clipboard(char *out, size_t cap) {
+    if (!out || cap < 2) return false;
+    out[0] = '\0';
+    if (!IsClipboardFormatAvailable(CF_TEXT) || !OpenClipboard(NULL)) return false;
+    HANDLE h = GetClipboardData(CF_TEXT);
+    bool ok = false;
+    if (h) {
+        const char *src = (const char *)GlobalLock(h);
+        if (src) {
+            // Trim leading/trailing whitespace & newlines
+            while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+            size_t i = 0;
+            while (src[i] && src[i] != '\r' && src[i] != '\n' && i + 1 < cap) {
+                out[i] = src[i];
+                i++;
+            }
+            while (i > 0 && (out[i - 1] == ' ' || out[i - 1] == '\t')) i--;
+            out[i] = '\0';
+            ok = (i > 0);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+static void save_current_config(void) {
+    int p = atoi(g_port_buf);
+    if (p > 0 && p <= 65535) g_cfg.port = (uint16_t)p;
+    coop_config_save(&g_cfg);
 }
 
 static bool ui_button(const char *label) {
     if (!fn_Button) return false;
     ImVec2 sz = { 0.0f, 0.0f };
+    return fn_Button(label, &sz);
+}
+
+static bool ui_button_wide(const char *label, float w, float h) {
+    if (!fn_Button) return false;
+    ImVec2 sz = { w, h };
     return fn_Button(label, &sz);
 }
 
@@ -187,6 +236,23 @@ static void hooked_ImGui_NewFrame(void) {
     }
 }
 
+static void do_join_input(const char *input) {
+    if (!input || !input[0]) {
+        set_feedback("Copy a friend's invite code first, then click Paste & Join.");
+        return;
+    }
+    snprintf(g_join_buf, sizeof(g_join_buf), "%s", input);
+    snprintf(g_cfg.last_join, sizeof(g_cfg.last_join), "%s", input);
+    save_current_config();
+    if (!net_client_join_smart(input, g_cfg.relay_url, g_cfg.player_name)) {
+        NetSnapshot tmp;
+        net_get_snapshot(&tmp);
+        set_feedback(tmp.status);
+    } else {
+        set_feedback("Connecting...");
+    }
+}
+
 static void draw_coop_overlay(void) {
     if (!fn_Begin || !fn_End || !fn_Text) return;
 
@@ -207,6 +273,7 @@ static void draw_coop_overlay(void) {
     net_get_snapshot(&ns);
     UpnpState upnp;
     upnp_get_state(&upnp);
+    double now = net_now_sec();
 
     // Compact top-left status badge
     ImVec2 pos = { 14.0f, 14.0f };
@@ -219,7 +286,9 @@ static void draw_coop_overlay(void) {
                     IMGUI_WIN_NO_SAVED_SETTINGS | IMGUI_WIN_NO_INPUTS;
     if (fn_Begin("##OdysseyCoopHUD", NULL, hud_flags)) {
         if (ns.role == NET_ROLE_HOST) {
-            fn_Text("Odyssey Co-op | HOST (%d/%d) | Code: %s | %s | F2 Menu",
+            const char *mode_lbl = (ns.transport == NET_TRANSPORT_RELAY) ? "ROOM" : "HOST";
+            fn_Text("Odyssey Co-op | %s (%d/%d) | Code: %s | %s | F2 Menu",
+                    mode_lbl,
                     ns.remote_count + 1, COOP_MAX_REMOTE_PEERS + 1,
                     ns.join_code,
                     snap.stage_name[0] ? snap.stage_name : "Lobby");
@@ -232,12 +301,10 @@ static void draw_coop_overlay(void) {
             fn_Text("Odyssey Co-op | Connecting... | %s | F2 Menu",
                     snap.stage_name[0] ? snap.stage_name : "Lobby");
         } else {
-            fn_Text("Odyssey Co-op | %s | (%.0f, %.0f, %.0f) | F2 Menu",
-                    snap.stage_name[0] ? snap.stage_name : "Ready",
-                    snap.pos[0], snap.pos[1], snap.pos[2]);
+            fn_Text("Odyssey Co-op | %s | F2 Play Online",
+                    snap.stage_name[0] ? snap.stage_name : "Ready");
         }
 
-        double now = net_now_sec();
         if (ns.last_toast[0] && (now - ns.last_toast_time) < 5.0) {
             fn_Text(">> %s", ns.last_toast);
         }
@@ -247,44 +314,93 @@ static void draw_coop_overlay(void) {
     if (!g_menu_open) return;
 
     ImVec2 mpos = { 14.0f, 64.0f };
-    ImVec2 msize = { 470.0f, 460.0f };
+    ImVec2 msize = { 490.0f, g_show_advanced ? 540.0f : 380.0f };
     if (fn_SetNextWindowPos) fn_SetNextWindowPos(&mpos, IMGUI_COND_FIRST_USE_EVER, &pivot);
-    if (fn_SetNextWindowSize) fn_SetNextWindowSize(&msize, IMGUI_COND_FIRST_USE_EVER);
-    if (fn_SetNextWindowBgAlpha) fn_SetNextWindowBgAlpha(0.92f);
+    if (fn_SetNextWindowSize) fn_SetNextWindowSize(&msize, IMGUI_COND_ALWAYS);
+    if (fn_SetNextWindowBgAlpha) fn_SetNextWindowBgAlpha(0.93f);
 
-    if (fn_Begin("Super Odyssey Co-op & Debug (F2)", &g_menu_open, IMGUI_WIN_NO_COLLAPSE)) {
-        fn_Text("Status: %s", ns.status);
+    if (fn_Begin("Super Odyssey Online Co-op (F2)", &g_menu_open, IMGUI_WIN_NO_COLLAPSE)) {
+        // Player Name (auto-saved)
         if (fn_InputText) {
-            fn_InputText("Player Name", g_name_buf, sizeof(g_name_buf), 0, NULL, NULL);
+            if (fn_InputText("Your Name", g_cfg.player_name, sizeof(g_cfg.player_name), 0, NULL, NULL)) {
+                save_current_config();
+            }
+        }
+
+        if (g_ui_feedback[0] && (now - g_ui_feedback_time) < 6.0) {
+            fn_Text(">> %s", g_ui_feedback);
         }
         if (fn_Separator) fn_Separator();
 
-        // --- Session Controls ---
         if (ns.role == NET_ROLE_OFFLINE) {
-            fn_Text("Host a Co-op Session:");
-            if (fn_InputText) fn_InputText("UDP Port", g_port_buf, sizeof(g_port_buf), 0, NULL, NULL);
-            if (ui_button("Host Game (UPnP + LAN)")) {
-                uint16_t port = (uint16_t)atoi(g_port_buf);
-                if (port == 0) port = COOP_DEFAULT_PORT;
-                net_host_start(port, g_name_buf, true);
-            }
-            if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
-            if (ui_button("Host LAN Only")) {
-                uint16_t port = (uint16_t)atoi(g_port_buf);
-                if (port == 0) port = COOP_DEFAULT_PORT;
-                net_host_start(port, g_name_buf, false);
+            // --- 1-CLICK HOST ---
+            fn_Text("Play with Friends:");
+            if (g_cfg.relay_url[0]) {
+                if (ui_button_wide("Create Online Room (6-Char Code, No Port Forward)", 455.0f, 32.0f)) {
+                    save_current_config();
+                    if (net_host_room(g_cfg.relay_url, NULL, g_cfg.player_name)) {
+                        NetSnapshot tmp;
+                        net_get_snapshot(&tmp);
+                        copy_to_clipboard(tmp.join_code);
+                        char msg[128];
+                        snprintf(msg, sizeof(msg), "Room %s copied! Send it to your friend.", tmp.join_code);
+                        set_feedback(msg);
+                    }
+                }
+                if (ui_button("Host Direct (LAN / UPnP + STUN)")) {
+                    save_current_config();
+                    if (net_host_start(g_cfg.port, g_cfg.player_name, true)) {
+                        NetSnapshot tmp;
+                        net_get_snapshot(&tmp);
+                        copy_to_clipboard(tmp.join_code);
+                        set_feedback("Hosting! Invite code copied to clipboard.");
+                    }
+                }
+            } else {
+                if (ui_button_wide("Host Game (Auto Online UPnP + STUN + LAN)", 455.0f, 32.0f)) {
+                    save_current_config();
+                    if (net_host_start(g_cfg.port, g_cfg.player_name, true)) {
+                        NetSnapshot tmp;
+                        net_get_snapshot(&tmp);
+                        copy_to_clipboard(tmp.join_code);
+                        set_feedback("Hosting! Invite code copied — send to a friend.");
+                    }
+                }
+                fn_Text("Tip: Behind strict Wi-Fi/CGNAT? Add a free Relay URL in Advanced.");
             }
 
             if (fn_Separator) fn_Separator();
-            fn_Text("Join by Join Code or IP:Port:");
-            if (fn_InputText) fn_InputText("Code / IP:Port", g_join_buf, sizeof(g_join_buf), 0, NULL, NULL);
-            if (ui_button("Join Session")) {
-                net_client_join(g_join_buf, g_name_buf);
+
+            // --- 1-CLICK JOIN ---
+            fn_Text("Join a Friend:");
+            if (ui_button_wide("Paste Invite Code & Join (from Clipboard)", 455.0f, 32.0f)) {
+                char clip[160];
+                if (read_from_clipboard(clip, sizeof(clip))) {
+                    do_join_input(clip);
+                } else {
+                    set_feedback("Clipboard is empty — copy your friend's code first.");
+                }
             }
 
+            if (fn_InputText) {
+                fn_InputText("Or type code", g_join_buf, sizeof(g_join_buf), 0, NULL, NULL);
+            }
+            if (ui_button("Join")) {
+                do_join_input(g_join_buf);
+            }
+            if (g_cfg.last_join[0]) {
+                if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
+                char rbtn[80];
+                snprintf(rbtn, sizeof(rbtn), "Rejoin Last (%.18s)", g_cfg.last_join);
+                if (ui_button(rbtn)) {
+                    do_join_input(g_cfg.last_join);
+                }
+            }
+
+            // --- AUTO-DISCOVERED LAN GAMES ---
             if (ns.lan_count > 0) {
                 if (fn_Separator) fn_Separator();
-                fn_Text("LAN Games Found (%d):", ns.lan_count);
+                fn_Text("Friends on Local Network (%d):", ns.lan_count);
                 for (int i = 0; i < ns.lan_count; i++) {
                     const NetLanHost *lh = &ns.lan_hosts[i];
                     if (fn_PushID) fn_PushID(100 + i);
@@ -296,40 +412,53 @@ static void draw_coop_overlay(void) {
                         snprintf(addr, sizeof(addr), "%u.%u.%u.%u:%u",
                                  (lh->ipv4 >> 24) & 0xFF, (lh->ipv4 >> 16) & 0xFF,
                                  (lh->ipv4 >> 8) & 0xFF, lh->ipv4 & 0xFF, (unsigned)lh->port);
-                        net_client_join(addr, g_name_buf);
+                        do_join_input(addr);
                     }
                     if (fn_PopID) fn_PopID();
                 }
             }
         } else {
+            // --- ACTIVE SESSION VIEW ---
+            fn_Text("Status: %s", ns.status);
             if (ns.role == NET_ROLE_HOST) {
-                fn_Text("Join Code: %s  (UDP %u)", ns.join_code, (unsigned)ns.port);
-                if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
-                if (ui_button("Copy Code")) {
-                    copy_to_clipboard(ns.join_code);
+                fn_Text("Reachability: %s", ns.nat_status);
+                fn_Text("Invite Code:  %s", ns.join_code);
+                if (fn_SameLine) fn_SameLine(0.0f, 10.0f);
+                if (ui_button("Copy Invite Code")) {
+                    if (copy_to_clipboard(ns.join_code)) {
+                        set_feedback("Invite code copied to clipboard!");
+                    }
                 }
-                if (upnp.attempted) {
-                    fn_Text("UPnP: %s", upnp.status);
+                if (ns.transport == NET_TRANSPORT_RELAY && g_cfg.relay_url[0]) {
+                    if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
+                    if (ui_button("Copy Full Link")) {
+                        char full[200];
+                        snprintf(full, sizeof(full), "%s/room/%s", g_cfg.relay_url, ns.join_code);
+                        if (copy_to_clipboard(full)) {
+                            set_feedback("Full room link copied! Friend can Paste & Join without configuring Relay URL.");
+                        }
+                    }
                 }
             }
-            if (ui_button("Disconnect")) {
+
+            if (ui_button("Leave Session")) {
                 net_disconnect();
+                set_feedback("Disconnected.");
             }
-            fn_Text("Packets TX: %u | RX: %u | Synced Moons: %u | Flags: %u",
-                    ns.tx_packets, ns.rx_packets, ns.synced_shines, ns.synced_checkpoints);
 
             if (fn_Separator) fn_Separator();
-            fn_Text("Connected Peers (%d):", ns.remote_count);
+            fn_Text("Players in Session (%d/5) | Moons Synced: %u | Flags: %u",
+                    ns.remote_count + 1, ns.synced_shines, ns.synced_checkpoints);
             for (int i = 0; i < ns.remote_count; i++) {
                 const NetPeerView *p = &ns.peers[i];
                 if (fn_PushID) fn_PushID(200 + i);
-                fn_Text("  #%u %s | %s | %ums", (unsigned)p->peer_id, p->name,
-                        p->stage[0] ? p->stage : "?", (unsigned)p->rtt_ms);
+                fn_Text("  %s  [%s]  %ums", p->name,
+                        p->stage[0] ? p->stage : "Loading...", (unsigned)p->rtt_ms);
                 bool same_stage = p->has_pose && snap.in_stage &&
                                   (p->stage[0] == '\0' || strcmp(p->stage, snap.stage_name) == 0);
                 if (same_stage) {
                     if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
-                    if (ui_button("TP to Peer")) {
+                    if (ui_button("TP to Friend")) {
                         float dest[3] = { p->pos[0], p->pos[1] + 80.0f, p->pos[2] };
                         game_v141_request_teleport(dest);
                     }
@@ -338,26 +467,52 @@ static void draw_coop_overlay(void) {
             }
         }
 
-        // --- Debug Tools ---
+        // --- COLLAPSIBLE ADVANCED & DEBUG ---
         if (fn_Separator) fn_Separator();
-        fn_Text("Debug | Stage: %s | Anim: %s | Puppets: %d/%d",
-                snap.stage_name[0] ? snap.stage_name : "(none)",
-                snap.anim_name[0] ? snap.anim_name : "-",
-                snap.puppets_active, snap.puppets_ready);
-        fn_Text("Pos: (%.1f, %.1f, %.1f)", snap.pos[0], snap.pos[1], snap.pos[2]);
-        if (snap.in_stage) {
-            if (ui_button("Save Pos")) {
-                memcpy(g_saved_pos, snap.pos, sizeof(g_saved_pos));
-                g_has_saved_pos = true;
+        if (ui_button(g_show_advanced ? "Hide Advanced & Debug" : "Show Advanced & Debug")) {
+            g_show_advanced = !g_show_advanced;
+        }
+        if (g_show_advanced) {
+            if (fn_InputText) {
+                fn_InputText("Relay URL", g_cfg.relay_url, sizeof(g_cfg.relay_url), 0, NULL, NULL);
+                fn_InputText("UDP Port", g_port_buf, sizeof(g_port_buf), 0, NULL, NULL);
+            }
+            if (ui_button("Save Settings")) {
+                save_current_config();
+                set_feedback("Saved to odyssey_coop.ini");
             }
             if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
-            if (g_has_saved_pos && ui_button("Load Pos")) {
-                game_v141_request_teleport(g_saved_pos);
+            if (ui_button("Paste Relay URL")) {
+                char clip[160];
+                if (read_from_clipboard(clip, sizeof(clip))) {
+                    snprintf(g_cfg.relay_url, sizeof(g_cfg.relay_url), "%s", clip);
+                    save_current_config();
+                    set_feedback("Relay URL pasted & saved!");
+                }
             }
-            if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
-            if (ui_button("Hop +250 Y")) {
-                float hop[3] = { snap.pos[0], snap.pos[1] + 250.0f, snap.pos[2] };
-                game_v141_request_teleport(hop);
+            if (upnp.attempted) {
+                fn_Text("UPnP: %s", upnp.status);
+            }
+            fn_Text("Stage: %s | Anim: %s | Puppets: %d/%d | TX:%u RX:%u",
+                    snap.stage_name[0] ? snap.stage_name : "(none)",
+                    snap.anim_name[0] ? snap.anim_name : "-",
+                    snap.puppets_active, snap.puppets_ready,
+                    ns.tx_packets, ns.rx_packets);
+            fn_Text("Pos: (%.1f, %.1f, %.1f)", snap.pos[0], snap.pos[1], snap.pos[2]);
+            if (snap.in_stage) {
+                if (ui_button("Save Pos")) {
+                    memcpy(g_saved_pos, snap.pos, sizeof(g_saved_pos));
+                    g_has_saved_pos = true;
+                }
+                if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
+                if (g_has_saved_pos && ui_button("Load Pos")) {
+                    game_v141_request_teleport(g_saved_pos);
+                }
+                if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
+                if (ui_button("Hop +250 Y")) {
+                    float hop[3] = { snap.pos[0], snap.pos[1] + 250.0f, snap.pos[2] };
+                    game_v141_request_teleport(hop);
+                }
             }
         }
     }
@@ -392,10 +547,10 @@ bool ui_imgui_init(void) {
     HMODULE exe = GetModuleHandleA(NULL);
     if (!exe) return false;
 
-    const char *env_name = getenv("ODYSSEY_COOP_NAME");
-    if (env_name && env_name[0]) {
-        strncpy(g_name_buf, env_name, sizeof(g_name_buf) - 1);
-        g_name_buf[sizeof(g_name_buf) - 1] = '\0';
+    coop_config_load(&g_cfg);
+    snprintf(g_port_buf, sizeof(g_port_buf), "%u", (unsigned)g_cfg.port);
+    if (g_cfg.last_join[0]) {
+        snprintf(g_join_buf, sizeof(g_join_buf), "%s", g_cfg.last_join);
     }
 
     decode_exe_globals(exe);

@@ -2,30 +2,57 @@
 
 Native Windows x64 **Online Co-op** + **Cutscene Skip** mods for **Super Odyssey PC Recomp (v1.3.1)** running **Super Mario Odyssey v1.4.1**.
 
-No Switch server, no external relay, no extra launcher required — drop `winmm.dll` and the `mods/SkipCutscenes` folder into your Super Odyssey PC Recomp directory, launch the game, and press **`F2`** to host or join a co-op session.
+Play with up to **5 players** using 1-click **Copy & Paste Invite Codes**, **6-character Online Room Codes** (zero port forwarding, works through any router/CGNAT), **automatic STUN + UPnP Direct P2P**, or **automatic LAN discovery**.
+
+---
+
+## Quick Install (Average Users — No Compiling!)
+
+1. Download **`SuperOdysseyCoop-v0.2.0-windows-x64.zip`** from [**Releases**](https://github.com/simowment/super-odyssey-recomp-coop/releases/latest).
+2. Extract the zip directly into your **`Super Odyssey PC Recomp`** folder (so `winmm.dll` sits next to `SuperOdysseyRecomp.exe`, and `mods/SkipCutscenes/exefs/1.4.1.pchtxt` is inside `mods/`).
+3. Launch `SuperOdysseyRecomp.exe` and press **`F2`** anytime to open the Co-op menu!
+
+> **Uninstall:** Delete `winmm.dll` (and `mods/SkipCutscenes/` if desired). Your saves and game files are never modified.
+
+---
+
+## How to Play Online (3 Clicks)
+
+Press **`F2`** in-game to open **Super Odyssey Online Co-op**:
+
+### Option A: Direct Online / LAN (Zero Setup)
+1. **Host:** Click **`Host Game (Auto Online UPnP + STUN + LAN)`**.
+   - Automatically maps your port via UPnP and discovers your public IP via STUN (`stun.cloudflare.com` / `stun.l.google.com`).
+   - Your **Invite Code** (`XXXX-XXXX-XX`) is **automatically copied to your clipboard**. Send it to your friend on Discord/chat!
+2. **Friend:** Copy the code, press **`F2`**, and click **`Paste Invite Code & Join`**. (Or on the same Wi-Fi/LAN, just click **`Join`** under **Friends on Local Network**!)
+
+### Option B: 6-Character Online Rooms (Works Behind ANY Router / CGNAT / College Wi-Fi)
+If your router blocks direct UDP or uses CGNAT (the `F2` menu will tell you `LAN Ready`), deploy the free 60-second **Cloudflare Workers Relay** included in [`relay/`](relay/README.md):
+1. Run `cd relay/cloudflare && npx wrangler login && npx wrangler deploy` (free tier: 100k req/day).
+2. Paste your `wss://...workers.dev` URL into **Show Advanced & Debug -> Paste Relay URL** (saved automatically to `odyssey_coop.ini`).
+3. Click **`Create Online Room`** — you get a 6-character code like **`MARIO2`**, or click **`Copy Full Link`** so your friend doesn't even need to paste a Relay URL — they just click **`Paste Invite Code & Join`**!
 
 ---
 
 ## Features
 
-### Online Co-op (`winmm.dll` native PC plugin)
-- **Up to 5 Players (Host + 4 Remote 3D Mario Puppets):** Renders real in-engine 3D Mario actors (full lighting, shadows, animations, and poses) using `PlayerFunction::initMarioModelActor`.
-- **Smooth 20 Hz UDP Netcode + Interpolation:** Star-topology UDP networking (`default port 47910`) with 80 ms linear + quaternion slerp interpolation so remote Marios glide smoothly at 60/120+ FPS.
-- **Easy Joining:**
-  - **10-Character Typo-Forgiving Join Codes** (`XXXX-XXXX-XX`, Crockford Base32 encoding IPv4 + Port + checksum, one-click Copy to Clipboard).
-  - **Automatic LAN Discovery:** Hosting broadcasts on UDP `47911`; LAN hosts appear in the `F2` menu with a 1-click **Join** button.
-  - **Automatic UPnP Port Forwarding:** Uses Windows `HNetCfg.NATUPnP` to map the UDP port automatically when supported by your router (and unmaps it cleanly on exit).
-  - **Direct `IP:Port` Join:** Works over localhost, LAN, Tailscale/ZeroTier, Hamachi, or port-forwarded internet connections.
-- **Shared Co-op World Events (Reliable Channel):**
-  - **Power Moons (`GameDataFunction::setGotShine`):** Collecting a Power Moon shares it reliably to connected peers and removes the collected Moon in their world.
-  - **Checkpoints (`CheckpointFlag::exeGet`):** Activating a Checkpoint Flag syncs it to peers in the same stage.
-- **Live HUD & `F2` Co-op / Debug Menu:**
-  - Unobtrusive top-left HUD badge showing session status, player count, Join Code / ping, stage name, and toast notifications.
-  - Press **`F2`** anytime to open the Co-op & Debug menu: Host/Join controls, LAN browser, connected player list with **TP to Peer**, live coordinates & animation readout, and Save/Load Position + Hop debug tools.
+### Online Co-op (`winmm.dll`)
+- **Up to 5 Players (Host + 4 Remote 3D Mario Puppets):** Real in-engine 3D Mario actors (`PlayerFunction::initMarioModelActor`) with live animations, lighting, and shadows.
+- **Zero-Typing 1-Click UX:**
+  - Auto-saves your name (defaults to Windows username), Relay URL, and last session in `odyssey_coop.ini`.
+  - **Auto-Copy** on Host + **1-Click Paste & Join** from Windows clipboard + **Rejoin Last** button.
+  - **Smart Auto-Detect:** Paste a 6-char Room Code (`MARIO2`), a full room link (`wss://.../room/MARIO2`), a 10-char Direct Join Code (`XXXX-XXXX-XX`), or `IP:Port` — the mod automatically picks the right transport.
+- **Hybrid Networking:**
+  - **WebSocket Room Relay** (native Windows `winhttp.dll` over HTTPS/WSS port 443 — zero extra DLLs, passes every firewall/CGNAT). Includes both Cloudflare Durable Objects ([`relay/cloudflare/`](relay/cloudflare/worker.js)) and zero-dependency Node.js ([`relay/node/server.mjs`](relay/node/server.mjs)) relays.
+  - **Direct UDP P2P** with automatic RFC 5389 **STUN** public IP discovery + NAT keepalive, automatic **UPnP** port mapping, and **LAN** broadcast discovery.
+  - Smooth 20 Hz pose updates with 80 ms linear + quaternion slerp interpolation.
+- **Shared Co-op World Events (Reliable ACK/Resend Channel):**
+  - **Power Moons (`GameDataFunction::setGotShine`)** and **Checkpoints (`CheckpointFlag::exeGet`)** sync reliably across connected peers.
+  - **TP to Friend** button in `F2` menu for instant same-stage teleportation, plus Save/Load Position & Hop debug tools under **Advanced & Debug**.
 
 ### Cutscene Skip Mod (`mods/SkipCutscenes/exefs/1.4.1.pchtxt`)
-- Skips the slow opening sequence on a new save (Joy-Con splash timer, `FirstSequenceScene`, Bowser Airship intro, post-opening black hold, and Cap Kingdom wake-up demo) — lands directly in playable Cap Kingdom in ~4 seconds.
-- Makes cutscenes immediately skippable (`WorldIntro`, `DemoOpening`, etc.) via clean ARM64 ExeFS patches targeting Super Mario Odyssey **v1.4.1** (`build ID b424be150a8e7d78701cbe7a439d9ebf`).
+- Skips the slow opening sequence on a new save (Joy-Con splash timer, `FirstSequenceScene`, Bowser Airship intro, post-opening black hold, and Cap Kingdom wake-up demo) — drops you into playable Cap Kingdom in ~4 seconds.
+- Makes cutscenes immediately skippable for Super Mario Odyssey **v1.4.1** (`build ID b424be150a8e7d78701cbe7a439d9ebf`).
 
 ---
 
@@ -36,88 +63,65 @@ No Switch server, no external relay, no extra launcher required — drop `winmm.
 
 ---
 
-## Installation
-
-1. Build from source (see below) or download the latest release archive.
-2. Copy **`winmm.dll`** into your `Super Odyssey PC Recomp` folder (next to `SuperOdysseyRecomp.exe`).
-3. *(Optional, recommended for fast starts)* Copy **`mods/SkipCutscenes/exefs/1.4.1.pchtxt`** into `<Super Odyssey PC Recomp>/mods/SkipCutscenes/exefs/1.4.1.pchtxt`.
-4. Launch `SuperOdysseyRecomp.exe`. You will see the **`Odyssey Co-op | ... | F2 Menu`** badge in the top-left corner.
-
-> **Uninstall:** Simply delete `winmm.dll` (and `mods/SkipCutscenes/` if installed). Your saves and game files are never modified.
-
----
-
-## How to Play Co-op
-
-1. Press **`F2`** in-game to open the **Super Odyssey Co-op & Debug** menu.
-2. **Host:**
-   - Enter your player name and click **Host Game (UPnP + LAN)** (or **Host LAN Only**).
-   - Click **Copy Code** and send the 10-character Join Code (`XXXX-XXXX-XX`) to your friends.
-   - If your router does not support UPnP, forward UDP port `47910` (or use a virtual LAN such as Tailscale / ZeroTier and share the Join Code or `IP:47910`).
-3. **Join:**
-   - If you are on the same LAN, click **Join** next to your friend's session under **LAN Games Found**.
-   - Otherwise, paste the **Join Code** (or `IP:Port`) into **Code / IP:Port** and click **Join Session**.
-4. **Same Kingdom:** When two players are in the same stage, each player's 3D Mario puppet appears automatically. Use **TP to Peer** in the `F2` menu to teleport straight to a friend in the same stage.
-
-### Command-Line / Environment Variables (Quick Launch & Testing)
-
-You can also auto-host or auto-join on launch using environment variables:
-
-| Variable | Example | Description |
-| :--- | :--- | :--- |
-| `ODYSSEY_COOP_MODE` | `host` or `join` | Automatically host or join on startup |
-| `ODYSSEY_COOP_PORT` | `47910` | Host UDP port (default `47910`) |
-| `ODYSSEY_COOP_ADDR` | `R2M0-30NV-4S` or `127.0.0.1:47910` | Join Code or `IP:Port` when `MODE=join` |
-| `ODYSSEY_COOP_NAME` | `Mario` | Player display name |
-| `ODYSSEY_COOP_UPNP` | `0` | Disable UPnP port mapping when hosting |
-| `ODYSSEY_COOP_LOG` | `coop.log` | Override log file path (default `odyssey_coop.log`) |
-
----
-
 ## Building from Source
 
-Requires **MinGW-w64 (`gcc`)** on Windows x64 (tested with MinGW-w64 GCC 15.2.0) and PowerShell.
+Requires **MinGW-w64 (`gcc`)** on Windows x64 and PowerShell:
 
 ```powershell
-# Build winmm.dll and run the offline netcode unit tests (no install)
+# Build winmm.dll and run the offline unit tests
 .\build.ps1 -NoInstall -Test
 
-# Build, run tests, and install into your Super Odyssey PC Recomp folder
+# Build, test, and install into your Super Odyssey PC Recomp folder
 .\build.ps1 -GameDir "C:\Path\To\Super Odyssey PC Recomp" -Test
 ```
 
-### Project Layout
+### Environment Variables (Automation & Quick Launch)
+
+| Variable | Example | Description |
+| :--- | :--- | :--- |
+| `ODYSSEY_COOP_MODE` | `host`, `host_room`, or `join` | Auto-start session on launch |
+| `ODYSSEY_COOP_RELAY` | `wss://your-relay.workers.dev` | WebSocket relay base URL |
+| `ODYSSEY_COOP_ROOM` | `MARIO2` | Custom room code when `MODE=host_room` |
+| `ODYSSEY_COOP_ADDR` | `MARIO2`, `wss://.../room/MARIO2`, `XXXX-XXXX-XX`, or `IP:Port` | Target when `MODE=join` |
+| `ODYSSEY_COOP_NAME` | `Mario` | Override player display name |
+| `ODYSSEY_COOP_PORT` | `47910` | Direct UDP port (default `47910`) |
+| `ODYSSEY_COOP_CONFIG` | `odyssey_coop.ini` | Override settings file path |
+| `ODYSSEY_COOP_LOG` | `odyssey_coop.log` | Override log file path |
+
+---
+
+## Project Layout
 
 ```text
 odyssey-recomp-coop/
 ├── build.ps1                         # Build, test, and install script (MinGW-w64 gcc)
 ├── mods/SkipCutscenes/exefs/
 │   └── 1.4.1.pchtxt                  # ExeFS cutscene-skip patches for SMO v1.4.1
+├── relay/
+│   ├── README.md                     # 60-second Cloudflare & Node.js relay deploy guide
+│   ├── cloudflare/                   # Free-tier Cloudflare Workers + Durable Objects relay
+│   └── node/server.mjs               # Zero-dependency Node.js WebSocket relay
 ├── src/
 │   ├── winmm_proxy.c / winmm.def     # Clean winmm.dll proxy loader & bootstrap thread
 │   ├── hook.h / hook.c               # Near-allocated x86-64 trampoline detour engine + gamelib resolver
 │   ├── guest_cpu.h                   # Recompiled ARM64 guest CPU register context & module tables
 │   ├── game_v141.h / game_v141.c     # SMO v1.4.1 hooks, 3D Mario puppet pool, Moon & Checkpoint sync
-│   ├── net.h / net.c                 # UDP star netcode, 80ms interpolation, reliable events, Join Codes, LAN
+│   ├── net.h / net.c                 # Hybrid UDP + Relay star netcode, 80ms interpolation, reliable events
+│   ├── relay.h / relay.c             # Native Windows WinHTTP WebSocket client
+│   ├── stun.h / stun.c               # RFC 5389 STUN public IP & mapped port discovery
 │   ├── upnp.h / upnp.c               # Async Windows COM UPnP UDP port mapper
-│   ├── ui_imgui.h / ui_imgui.c       # Per-frame ImGui HUD pill & interactive F2 Co-op/Debug menu
+│   ├── config.h / config.c           # Persistent odyssey_coop.ini settings
+│   ├── ui_imgui.h / ui_imgui.c       # Per-frame ImGui HUD pill & 1-click F2 Co-op menu
 │   └── coop_log.h / coop_log.c       # Thread-safe runtime logger
 └── tests/
-    └── test_net.c                    # Offline unit tests (Join Codes, IP parsing, loopback UDP handshake/sync)
+    └── test_net.c                    # Offline unit tests (Join Codes, Room Codes, STUN, loopback UDP)
 ```
-
----
-
-## Known Limitations & Roadmap
-
-- Puppet models currently spawn in Mario's standard outfit (`"Mario"`). Syncing custom costumes, thrown Cappy position, and captured enemies is planned for future updates.
-- Power Moon and Checkpoint Flag sync applies immediately when both players are in the same stage; cross-stage warp-to-friend is planned next.
 
 ---
 
 ## Legal Disclaimer & Credits
 
-- This repository contains **only original C source code and small IPS/pchtxt offset patches**. It contains **zero** Nintendo game files, ROMs, assets, binaries, or extracted data. You must legally own Super Mario Odyssey (v1.4.1) and use it with [Super Odyssey PC Recomp](https://github.com/Simon3Sarkis/super-odyssey-pc-recomp).
+- This repository and its releases contain **only original C/JS source code, our compiled `winmm.dll` plugin, and small IPS/pchtxt offset patches**. They contain **zero** Nintendo game files, ROMs, assets, binaries, or extracted data. You must legally own Super Mario Odyssey (v1.4.1) and use it with [Super Odyssey PC Recomp](https://github.com/Simon3Sarkis/super-odyssey-pc-recomp).
 - Not affiliated with or endorsed by Nintendo.
-- **AI Disclosure:** This mod (reverse-engineering v1.4.1 offsets, C proxy/hook/netcode/UI implementation, cutscene-skip patches, and automated two-instance verification) was created collaboratively with AI assistance.
+- **AI Disclosure:** This mod (v1.4.1 reverse engineering, C proxy/hook/netcode/STUN/relay/UI implementation, cutscene-skip patches, relay servers, and automated two-instance verification) was created collaboratively with AI assistance.
 - Licensed under the [MIT License](LICENSE).

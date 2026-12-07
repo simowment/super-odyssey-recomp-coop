@@ -1,0 +1,19 @@
+{
+  "name": "odyssey-coop-relay",
+  "main": "worker.js",
+  "compatibility_date": "2025-05-01",
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "ROOM_RELAY",
+        "class_name": "RoomRelay"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RoomRelay"]
+    }
+  ]
+}

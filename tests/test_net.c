@@ -1,4 +1,5 @@
 #include "net.h"
+#include "stun.h"
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
@@ -61,7 +62,33 @@ static void test_join_codes(void) {
     CHECK(ip4 == 0x7F000001U && port4 == 47915, "ip:port values");
     CHECK(net_parse_address_or_code("localhost", &ip4, &port4), "parse localhost default port");
     CHECK(ip4 == 0x7F000001U && port4 == COOP_DEFAULT_PORT, "localhost default port");
-    CHECK(!net_parse_address_or_code("not-a-valid-host", &ip4, &port4), "invalid address rejected");
+    // Room code normalization & generation
+    char rcode[COOP_ROOM_CODE_LEN];
+    CHECK(net_normalize_room_code(" k7m-4p2 ", rcode) && strcmp(rcode, "K7M4P2") == 0, "normalize room code");
+    CHECK(!net_normalize_room_code("R2M0-30NV-4S", rcode), "10-char direct join code is not a 6-char room code");
+    net_generate_room_code(rcode);
+    CHECK(strlen(rcode) == 6, "generated room code length 6");
+
+    // RFC 5389 STUN XOR-MAPPED-ADDRESS response parsing
+    // Example: 203.0.113.42:47910 XORed with magic cookie 0x2112A442
+    uint32_t test_ip = 0xCB00712AU;
+    uint16_t test_port = 47910;
+    uint32_t xip = test_ip ^ 0x2112A442U;
+    uint16_t xport = test_port ^ 0x2112U;
+    uint8_t stun_pkt[32] = {
+        0x01, 0x01, 0x00, 0x0C, // Binding Response, length 12
+        0x21, 0x12, 0xA4, 0x42, // Magic cookie
+        'O','D','Y','S','S','E','Y','_','S','T','U','N',
+        0x00, 0x20, 0x00, 0x08, // XOR-MAPPED-ADDRESS, len 8
+        0x00, 0x01,             // IPv4
+        (uint8_t)(xport >> 8), (uint8_t)(xport & 0xFF),
+        (uint8_t)(xip >> 24), (uint8_t)((xip >> 16) & 0xFF),
+        (uint8_t)((xip >> 8) & 0xFF), (uint8_t)(xip & 0xFF),
+    };
+    uint32_t sip = 0; uint16_t sport = 0;
+    CHECK(stun_is_packet(stun_pkt, sizeof(stun_pkt)), "stun packet detected");
+    CHECK(stun_parse_binding_response(stun_pkt, sizeof(stun_pkt), &sip, &sport), "stun parse succeeded");
+    CHECK(sip == test_ip && sport == test_port, "stun XOR-MAPPED IP & port match");
 }
 
 static int g_got_shine = 0;

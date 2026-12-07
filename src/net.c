@@ -1,5 +1,8 @@
 #include "net.h"
 #include "upnp.h"
+#include "stun.h"
+#include "relay.h"
+#include "config.h"
 #include "coop_log.h"
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -104,7 +107,6 @@ typedef struct {
 } PktLanBeacon;
 #pragma pack(pop)
 
-// Interpolation ring per remote peer (smooths 20 Hz updates to 60+ fps)
 #define POSE_HISTORY 4
 typedef struct {
     double recv_time;
@@ -120,7 +122,7 @@ typedef struct {
     uint32_t seq;
     double last_send;
     int retries;
-    uint8_t target_peer; // 0 = host (client mode), or specific peer_id (host mode)
+    uint8_t target_peer;
     PktEvent pkt;
 } ReliableOut;
 
@@ -133,7 +135,8 @@ typedef struct {
 typedef struct {
     bool active;
     uint8_t peer_id;
-    struct sockaddr_in addr;
+    uint8_t relay_slot;       // non-zero when peer is connected over Relay
+    struct sockaddr_in addr;  // valid when peer is connected over direct UDP
     char name[COOP_NAME_LEN];
     char stage[COOP_STAGE_LEN];
     uint32_t rtt_ms;
@@ -151,10 +154,14 @@ static SOCKET g_sock = INVALID_SOCKET;
 static SOCKET g_lan_sock = INVALID_SOCKET;
 
 static NetRole g_role = NET_ROLE_OFFLINE;
+static NetTransport g_transport = NET_TRANSPORT_NONE;
 static bool g_client_connected = false;
 static uint8_t g_local_id = 0;
 static uint16_t g_port = COOP_DEFAULT_PORT;
 static uint32_t g_local_ipv4 = 0x7F000001U;
+static uint32_t g_stun_ipv4 = 0;
+static uint16_t g_stun_port = 0;
+static char g_room_code[COOP_ROOM_CODE_LEN] = "";
 static struct sockaddr_in g_host_addr;
 
 static char g_local_name[COOP_NAME_LEN] = "Mario";
@@ -176,6 +183,7 @@ static double g_last_ping_send = 0.0;
 static double g_last_hello_send = 0.0;
 static double g_last_beacon_send = 0.0;
 static double g_last_peerinfo_send = 0.0;
+static double g_last_stun_send = 0.0;
 static double g_host_last_seen = 0.0;
 
 static RemotePeer g_peers[COOP_MAX_REMOTE_PEERS];
@@ -224,8 +232,9 @@ static void set_toast_locked(const char *fmt, ...) {
     coop_log("[net] %s", g_toast);
 }
 
-// ---------- Crockford Base32 Join Codes ----------
+// ---------- Crockford Base32 Join Codes & 6-Char Room Codes ----------
 static const char B32_ALPHABET[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+static const char ROOM_ALPHABET[] = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"; // avoids 0/O/1/I/L
 
 static int b32_val(char ch) {
     ch = (char)toupper((unsigned char)ch);
@@ -238,8 +247,7 @@ static int b32_val(char ch) {
 }
 
 void net_encode_join_code(uint32_t ipv4, uint16_t port, char out[16]) {
-    uint64_t payload = ((uint64_t)ipv4 << 16) | (uint64_t)port; // 48 bits
-    // 2-bit checksum (XOR fold of bytes) -> 50 bits = 10 Base32 chars
+    uint64_t payload = ((uint64_t)ipv4 << 16) | (uint64_t)port;
     uint32_t sum = ((ipv4 >> 24) ^ (ipv4 >> 16) ^ (ipv4 >> 8) ^ ipv4 ^ (port >> 8) ^ port) & 0xFFU;
     uint64_t chk = ((sum ^ (sum >> 2) ^ (sum >> 4) ^ (sum >> 6)) & 3U);
     uint64_t bits = (payload << 2) | chk;
@@ -258,7 +266,7 @@ bool net_decode_join_code(const char *code, uint32_t *out_ipv4, uint16_t *out_po
     uint64_t bits = 0;
     int count = 0;
     for (const char *p = code; *p; p++) {
-        if (*p == '-' || *p == ' ' || *p == '\t') continue;
+        if (*p == '-' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
         int v = b32_val(*p);
         if (v < 0) return false;
         if (count >= 10) return false;
@@ -280,21 +288,44 @@ bool net_decode_join_code(const char *code, uint32_t *out_ipv4, uint16_t *out_po
     return true;
 }
 
+bool net_normalize_room_code(const char *input, char out[COOP_ROOM_CODE_LEN]) {
+    if (!input || !out) return false;
+    int n = 0;
+    for (const char *p = input; *p; p++) {
+        if (*p == '-' || *p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') continue;
+        char c = (char)toupper((unsigned char)*p);
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))) return false;
+        if (n >= 8) return false; // 10-char codes are Direct Base32 Join Codes, not Room Codes
+        out[n++] = c;
+    }
+    out[n] = '\0';
+    return (n >= 4 && n <= 8);
+}
+
+void net_generate_room_code(char out[COOP_ROOM_CODE_LEN]) {
+    LARGE_INTEGER qpc;
+    QueryPerformanceCounter(&qpc);
+    uint64_t seed = (uint64_t)qpc.QuadPart ^ ((uint64_t)GetCurrentProcessId() << 17) ^ GetTickCount64();
+    size_t alpha_len = strlen(ROOM_ALPHABET);
+    for (int i = 0; i < 6; i++) {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        out[i] = ROOM_ALPHABET[(seed >> 33) % alpha_len];
+    }
+    out[6] = '\0';
+}
+
 bool net_parse_address_or_code(const char *input, uint32_t *out_ipv4, uint16_t *out_port) {
     if (!input) return false;
     while (*input == ' ' || *input == '\t') input++;
     if (!*input) return false;
 
-    // Try Join Code first (if no '.' present)
-    if (!strchr(input, '.')) {
+    if (!strchr(input, '.') && !strchr(input, ':')) {
         if (net_decode_join_code(input, out_ipv4, out_port)) return true;
     }
 
-    // Parse IPv4[:port]
     char buf[128];
     strncpy(buf, input, sizeof(buf) - 1);
     buf[sizeof(buf) - 1] = '\0';
-    // Trim trailing spaces
     size_t len = strlen(buf);
     while (len > 0 && (buf[len - 1] == ' ' || buf[len - 1] == '\r' || buf[len - 1] == '\n')) {
         buf[--len] = '\0';
@@ -324,7 +355,6 @@ bool net_parse_address_or_code(const char *input, uint32_t *out_ipv4, uint16_t *
 }
 
 static uint32_t detect_local_ipv4(void) {
-    // Route-probe a UDP socket toward 8.8.8.8:53 (sends zero packets) to learn outbound LAN IP
     SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (s == INVALID_SOCKET) return 0x7F000001U;
     struct sockaddr_in dst;
@@ -367,10 +397,44 @@ static void open_lan_socket(void) {
     g_lan_sock = s;
 }
 
-static void send_raw(const void *buf, int len, const struct sockaddr_in *to) {
-    if (g_sock == INVALID_SOCKET || !to) return;
-    sendto(g_sock, (const char *)buf, len, 0, (const struct sockaddr *)to, sizeof(*to));
-    g_tx_pkts++;
+// Unified transport send helpers
+static void send_to_host_locked(const void *buf, int len) {
+    if (g_transport == NET_TRANSPORT_UDP) {
+        if (g_sock == INVALID_SOCKET) return;
+        sendto(g_sock, (const char *)buf, len, 0, (const struct sockaddr *)&g_host_addr, sizeof(g_host_addr));
+        g_tx_pkts++;
+    } else if (g_transport == NET_TRANSPORT_RELAY) {
+        if (relay_send(buf, len)) g_tx_pkts++;
+    }
+}
+
+static void send_to_peer_locked(const RemotePeer *p, const void *buf, int len) {
+    if (!p || !p->active) return;
+    if (g_transport == NET_TRANSPORT_UDP) {
+        if (g_sock == INVALID_SOCKET) return;
+        sendto(g_sock, (const char *)buf, len, 0, (const struct sockaddr *)&p->addr, sizeof(p->addr));
+        g_tx_pkts++;
+    } else if (g_transport == NET_TRANSPORT_RELAY) {
+        if (len <= 0 || len > 500) return;
+        uint8_t frame[512];
+        frame[0] = p->relay_slot;
+        memcpy(frame + 1, buf, (size_t)len);
+        if (relay_send(frame, len + 1)) g_tx_pkts++;
+    }
+}
+
+static void send_to_origin_locked(const struct sockaddr_in *udp_from, uint8_t relay_slot, const void *buf, int len) {
+    if (g_transport == NET_TRANSPORT_UDP && udp_from) {
+        if (g_sock == INVALID_SOCKET) return;
+        sendto(g_sock, (const char *)buf, len, 0, (const struct sockaddr *)udp_from, sizeof(*udp_from));
+        g_tx_pkts++;
+    } else if (g_transport == NET_TRANSPORT_RELAY && relay_slot != 0) {
+        if (len <= 0 || len > 500) return;
+        uint8_t frame[512];
+        frame[0] = relay_slot;
+        memcpy(frame + 1, buf, (size_t)len);
+        if (relay_send(frame, len + 1)) g_tx_pkts++;
+    }
 }
 
 static bool sockaddr_eq(const struct sockaddr_in *a, const struct sockaddr_in *b) {
@@ -384,9 +448,14 @@ static RemotePeer *find_peer_by_id(uint8_t id) {
     return NULL;
 }
 
-static RemotePeer *find_peer_by_addr(const struct sockaddr_in *addr) {
+static RemotePeer *find_peer_by_origin(const struct sockaddr_in *addr, uint8_t relay_slot) {
     for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
-        if (g_peers[i].active && sockaddr_eq(&g_peers[i].addr, addr)) return &g_peers[i];
+        if (!g_peers[i].active) continue;
+        if (g_transport == NET_TRANSPORT_RELAY) {
+            if (g_peers[i].relay_slot == relay_slot) return &g_peers[i];
+        } else if (addr && sockaddr_eq(&g_peers[i].addr, addr)) {
+            return &g_peers[i];
+        }
     }
     return NULL;
 }
@@ -399,7 +468,6 @@ static RemotePeer *alloc_peer(uint8_t forced_id) {
             if (forced_id) {
                 g_peers[i].peer_id = forced_id;
             } else {
-                // Pick lowest unused peer_id in 2..250 (1 is host)
                 for (uint8_t cand = 2; cand < 250; cand++) {
                     if (!find_peer_by_id(cand)) {
                         g_peers[i].peer_id = cand;
@@ -415,7 +483,7 @@ static RemotePeer *alloc_peer(uint8_t forced_id) {
 
 static void push_pose_sample(RemotePeer *p, double now, const PktPose *pkt) {
     if (pkt->h.seq != 0 && pkt->h.seq <= p->last_pose_seq && (p->last_pose_seq - pkt->h.seq) < 1000) {
-        return; // drop out-of-order older pose
+        return;
     }
     p->last_pose_seq = pkt->h.seq;
     PoseSample *s = &p->samples[p->sample_head];
@@ -461,7 +529,6 @@ static bool sample_interpolated_pose(const RemotePeer *p, double now, float out_
     int n = p->sample_count;
     if (n <= 0 || n > POSE_HISTORY) return false;
 
-    // Collect samples in chronological order
     const PoseSample *ordered[POSE_HISTORY] = {0};
     int oldest = (p->sample_head - n + POSE_HISTORY) % POSE_HISTORY;
     for (int i = 0; i < n; i++) {
@@ -478,7 +545,6 @@ static bool sample_interpolated_pose(const RemotePeer *p, double now, float out_
         return true;
     }
 
-    // Render 80ms behind realtime for silky interpolation across 50ms (20 Hz) packets
     double render_t = now - 0.080;
     if (render_t >= latest->recv_time) {
         memcpy(out_pos, latest->pos, 12);
@@ -499,7 +565,6 @@ static bool sample_interpolated_pose(const RemotePeer *p, double now, float out_
             float t = (dt > 1e-4) ? (float)((render_t - a->recv_time) / dt) : 1.0f;
             if (t < 0.0f) t = 0.0f;
             if (t > 1.0f) t = 1.0f;
-            // Snap if teleported (> 1500 units in one tick)
             float dx = b->pos[0] - a->pos[0];
             float dy = b->pos[1] - a->pos[1];
             float dz = b->pos[2] - a->pos[2];
@@ -538,7 +603,7 @@ static void enqueue_reliable_locked(uint8_t target_peer, const PktEvent *evt, do
     for (int i = 0; i < MAX_PENDING_RELIABLE; i++) {
         if (!g_rel_out[i].active) { slot = i; break; }
     }
-    if (slot < 0) slot = 0; // overwrite oldest if queue full
+    if (slot < 0) slot = 0;
     g_rel_out[slot].active = true;
     g_rel_out[slot].seq = evt->h.seq;
     g_rel_out[slot].last_send = now;
@@ -547,10 +612,10 @@ static void enqueue_reliable_locked(uint8_t target_peer, const PktEvent *evt, do
     g_rel_out[slot].pkt = *evt;
 
     if (g_role == NET_ROLE_CLIENT) {
-        send_raw(evt, sizeof(*evt), &g_host_addr);
+        send_to_host_locked(evt, sizeof(*evt));
     } else if (g_role == NET_ROLE_HOST) {
         RemotePeer *p = find_peer_by_id(target_peer);
-        if (p) send_raw(evt, sizeof(*evt), &p->addr);
+        if (p) send_to_peer_locked(p, evt, sizeof(*evt));
     }
 }
 
@@ -618,29 +683,38 @@ void net_shutdown(void) {
 
 void net_disconnect(void) {
     ensure_net_cs();
+    bool was_relay = false;
     EnterCriticalSection(&g_net_cs);
-    if (g_sock != INVALID_SOCKET && g_role != NET_ROLE_OFFLINE) {
+    was_relay = (g_transport == NET_TRANSPORT_RELAY);
+    if (g_role != NET_ROLE_OFFLINE) {
         PktHeader bye = { COOP_MAGIC, COOP_PROTO_V, PKT_BYE, g_local_id, 0, 0 };
         if (g_role == NET_ROLE_CLIENT && g_client_connected) {
-            send_raw(&bye, sizeof(bye), &g_host_addr);
+            send_to_host_locked(&bye, sizeof(bye));
         } else if (g_role == NET_ROLE_HOST) {
             for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
-                if (g_peers[i].active) send_raw(&bye, sizeof(bye), &g_peers[i].addr);
+                if (g_peers[i].active) send_to_peer_locked(&g_peers[i], &bye, sizeof(bye));
             }
         }
+    }
+    if (g_sock != INVALID_SOCKET) {
         closesocket(g_sock);
         g_sock = INVALID_SOCKET;
     }
     g_role = NET_ROLE_OFFLINE;
+    g_transport = NET_TRANSPORT_NONE;
     g_client_connected = false;
     g_local_id = 0;
     g_client_rtt_ms = 0;
+    g_stun_ipv4 = 0;
+    g_stun_port = 0;
+    g_room_code[0] = '\0';
     memset(g_peers, 0, sizeof(g_peers));
     memset(g_rel_out, 0, sizeof(g_rel_out));
     memset(g_seen, 0, sizeof(g_seen));
     snprintf(g_status, sizeof(g_status), "Offline");
     LeaveCriticalSection(&g_net_cs);
 
+    if (was_relay) relay_disconnect();
     upnp_unmap();
 }
 
@@ -671,14 +745,18 @@ bool net_host_start(uint16_t port, const char *player_name, bool enable_upnp) {
     EnterCriticalSection(&g_net_cs);
     g_sock = s;
     g_role = NET_ROLE_HOST;
+    g_transport = NET_TRANSPORT_UDP;
     g_local_id = 1;
     g_port = port;
+    g_stun_ipv4 = 0;
+    g_stun_port = 0;
     g_pose_seq = 0;
     g_rel_seq = 0;
     g_tx_pkts = 0;
     g_rx_pkts = 0;
     g_synced_shines = 0;
     g_synced_checkpoints = 0;
+    g_last_stun_send = 0.0;
     if (player_name && player_name[0]) {
         strncpy(g_local_name, player_name, sizeof(g_local_name) - 1);
         g_local_name[sizeof(g_local_name) - 1] = '\0';
@@ -686,23 +764,157 @@ bool net_host_start(uint16_t port, const char *player_name, bool enable_upnp) {
     char code[16];
     net_encode_join_code(g_local_ipv4, port, code);
     snprintf(g_status, sizeof(g_status), "Hosting on UDP %u (Code %s)", (unsigned)port, code);
-    set_toast_locked("Hosting Co-op on UDP %u | Code: %s", (unsigned)port, code);
+    set_toast_locked("Hosting Direct Co-op | Code: %s", code);
     LeaveCriticalSection(&g_net_cs);
 
     if (enable_upnp) {
         upnp_map_async(port, g_local_ipv4);
+        stun_send_probe(s);
+    }
+    return true;
+}
+
+bool net_host_room(const char *relay_url, const char *room_code_opt, const char *player_name) {
+    if (!g_wsa_ok && !net_init()) return false;
+    if (!relay_url || !relay_url[0]) {
+        ensure_net_cs();
+        EnterCriticalSection(&g_net_cs);
+        snprintf(g_status, sizeof(g_status), "Set a Relay URL in Advanced first (or use Direct Host)");
+        LeaveCriticalSection(&g_net_cs);
+        return false;
+    }
+    net_disconnect();
+
+    char room[COOP_ROOM_CODE_LEN];
+    if (room_code_opt && room_code_opt[0]) {
+        if (!net_normalize_room_code(room_code_opt, room)) {
+            net_generate_room_code(room);
+        }
+    } else {
+        net_generate_room_code(room);
+    }
+
+    ensure_net_cs();
+    EnterCriticalSection(&g_net_cs);
+    g_role = NET_ROLE_HOST;
+    g_transport = NET_TRANSPORT_RELAY;
+    g_local_id = 1;
+    g_pose_seq = 0;
+    g_rel_seq = 0;
+    g_tx_pkts = 0;
+    g_rx_pkts = 0;
+    g_synced_shines = 0;
+    g_synced_checkpoints = 0;
+    snprintf(g_room_code, sizeof(g_room_code), "%s", room);
+    if (player_name && player_name[0]) {
+        strncpy(g_local_name, player_name, sizeof(g_local_name) - 1);
+        g_local_name[sizeof(g_local_name) - 1] = '\0';
+    }
+    snprintf(g_status, sizeof(g_status), "Opening Online Room %s...", room);
+    set_toast_locked("Room %s created! Send this 6-char code to friends.", room);
+    LeaveCriticalSection(&g_net_cs);
+
+    if (!relay_connect_async(relay_url, room, true)) {
+        net_disconnect();
+        return false;
     }
     return true;
 }
 
 bool net_client_join(const char *code_or_addr, const char *player_name) {
+    return net_client_join_smart(code_or_addr, NULL, player_name);
+}
+
+bool net_client_join_smart(const char *input, const char *relay_url, const char *player_name) {
     if (!g_wsa_ok && !net_init()) return false;
-    uint32_t ip = 0;
-    uint16_t port = 0;
-    if (!net_parse_address_or_code(code_or_addr, &ip, &port)) {
+    if (!input) return false;
+    while (*input == ' ' || *input == '\t' || *input == '\r' || *input == '\n') input++;
+    if (!*input) return false;
+
+    // Case 1: Full ws:// or wss:// URL containing /room/<CODE>
+    if (_strnicmp(input, "ws://", 5) == 0 || _strnicmp(input, "wss://", 6) == 0 ||
+        _strnicmp(input, "http://", 7) == 0 || _strnicmp(input, "https://", 8) == 0) {
+        const char *rm = strstr(input, "/room/");
+        if (rm) {
+            char base[160] = {0};
+            size_t blen = (size_t)(rm - input);
+            if (blen >= sizeof(base)) blen = sizeof(base) - 1;
+            memcpy(base, input, blen);
+            char code[COOP_ROOM_CODE_LEN];
+            const char *cstart = rm + 6;
+            char raw_code[32] = {0};
+            size_t k = 0;
+            while (cstart[k] && cstart[k] != '?' && cstart[k] != '/' && k + 1 < sizeof(raw_code)) {
+                raw_code[k] = cstart[k]; k++;
+            }
+            if (net_normalize_room_code(raw_code, code)) {
+                relay_url = base;
+                input = code;
+                goto join_relay;
+            }
+        }
+    }
+
+    // Case 2: Short 4..8 char room code (no '.' and no ':') -> Relay Room!
+    char room[COOP_ROOM_CODE_LEN];
+    if (!strchr(input, '.') && !strchr(input, ':') && net_normalize_room_code(input, room)) {
+        if (!relay_url || !relay_url[0]) {
+            CoopConfig cfg;
+            coop_config_load(&cfg);
+            if (cfg.relay_url[0]) {
+                // Use configured relay URL
+                static char cfg_relay_buf[160];
+                snprintf(cfg_relay_buf, sizeof(cfg_relay_buf), "%s", cfg.relay_url);
+                relay_url = cfg_relay_buf;
+            }
+        }
+        if (!relay_url || !relay_url[0]) {
+            ensure_net_cs();
+            EnterCriticalSection(&g_net_cs);
+            snprintf(g_status, sizeof(g_status), "6-char Room Code needs a Relay URL in Advanced");
+            LeaveCriticalSection(&g_net_cs);
+            return false;
+        }
+        input = room;
+join_relay:
+        net_disconnect();
         ensure_net_cs();
         EnterCriticalSection(&g_net_cs);
-        snprintf(g_status, sizeof(g_status), "Invalid Join Code or IP:Port");
+        g_role = NET_ROLE_CLIENT;
+        g_transport = NET_TRANSPORT_RELAY;
+        g_client_connected = false;
+        g_local_id = 0;
+        g_pose_seq = 0;
+        g_rel_seq = 0;
+        g_tx_pkts = 0;
+        g_rx_pkts = 0;
+        g_synced_shines = 0;
+        g_synced_checkpoints = 0;
+        g_last_hello_send = 0.0;
+        g_host_last_seen = net_now_sec();
+        snprintf(g_room_code, sizeof(g_room_code), "%s", input);
+        if (player_name && player_name[0]) {
+            strncpy(g_local_name, player_name, sizeof(g_local_name) - 1);
+            g_local_name[sizeof(g_local_name) - 1] = '\0';
+        }
+        snprintf(g_status, sizeof(g_status), "Joining Online Room %s...", g_room_code);
+        set_toast_locked("Joining Online Room %s...", g_room_code);
+        LeaveCriticalSection(&g_net_cs);
+
+        if (!relay_connect_async(relay_url, g_room_code, false)) {
+            net_disconnect();
+            return false;
+        }
+        return true;
+    }
+
+    // Case 3: Direct 10-char Base32 Join Code or IP[:Port]
+    uint32_t ip = 0;
+    uint16_t port = 0;
+    if (!net_parse_address_or_code(input, &ip, &port)) {
+        ensure_net_cs();
+        EnterCriticalSection(&g_net_cs);
+        snprintf(g_status, sizeof(g_status), "Invalid Room Code, Join Code, or IP:Port");
         LeaveCriticalSection(&g_net_cs);
         return false;
     }
@@ -724,6 +936,7 @@ bool net_client_join(const char *code_or_addr, const char *player_name) {
     EnterCriticalSection(&g_net_cs);
     g_sock = s;
     g_role = NET_ROLE_CLIENT;
+    g_transport = NET_TRANSPORT_UDP;
     g_client_connected = false;
     g_local_id = 0;
     g_port = port;
@@ -752,19 +965,22 @@ bool net_client_join(const char *code_or_addr, const char *player_name) {
 }
 
 void net_check_env_autoconnect(void) {
+    CoopConfig cfg;
+    coop_config_load(&cfg);
     const char *mode = getenv("ODYSSEY_COOP_MODE");
     if (!mode || !mode[0]) return;
-    const char *name = getenv("ODYSSEY_COOP_NAME");
+
     if (_stricmp(mode, "host") == 0) {
-        const char *port_s = getenv("ODYSSEY_COOP_PORT");
-        uint16_t port = (port_s && atoi(port_s) > 0) ? (uint16_t)atoi(port_s) : COOP_DEFAULT_PORT;
         const char *upnp_s = getenv("ODYSSEY_COOP_UPNP");
         bool do_upnp = !(upnp_s && upnp_s[0] == '0');
-        net_host_start(port, (name && name[0]) ? name : "HostMario", do_upnp);
+        net_host_start(cfg.port, cfg.player_name, do_upnp);
+    } else if (_stricmp(mode, "host_room") == 0) {
+        const char *room = getenv("ODYSSEY_COOP_ROOM");
+        net_host_room(cfg.relay_url, room, cfg.player_name);
     } else if (_stricmp(mode, "join") == 0) {
         const char *addr = getenv("ODYSSEY_COOP_ADDR");
         if (addr && addr[0]) {
-            net_client_join(addr, (name && name[0]) ? name : "GuestMario");
+            net_client_join_smart(addr, cfg.relay_url, cfg.player_name);
         }
     }
 }
@@ -796,8 +1012,7 @@ void net_broadcast_checkpoint(const char *stage, const char *obj_id) {
 static void poll_lan_discovery_locked(double now, const NetLocalState *local) {
     if (g_lan_sock == INVALID_SOCKET) return;
 
-    // Broadcast beacon every 1.5s when hosting
-    if (g_role == NET_ROLE_HOST && (now - g_last_beacon_send) >= 1.5) {
+    if (g_role == NET_ROLE_HOST && g_transport == NET_TRANSPORT_UDP && (now - g_last_beacon_send) >= 1.5) {
         g_last_beacon_send = now;
         PktLanBeacon b;
         memset(&b, 0, sizeof(b));
@@ -819,7 +1034,6 @@ static void poll_lan_discovery_locked(double now, const NetLocalState *local) {
         sendto(g_lan_sock, (const char *)&b, sizeof(b), 0, (struct sockaddr *)&bcast, sizeof(bcast));
     }
 
-    // Drain incoming LAN beacons
     for (int iter = 0; iter < 8; iter++) {
         PktLanBeacon b;
         struct sockaddr_in from;
@@ -828,7 +1042,7 @@ static void poll_lan_discovery_locked(double now, const NetLocalState *local) {
         if (r < (int)sizeof(PktLanBeacon)) break;
         if (b.h.magic != COOP_MAGIC || b.h.type != PKT_LAN_BEACON) continue;
         uint32_t ip = ntohl(from.sin_addr.s_addr);
-        if (g_role == NET_ROLE_HOST && ip == g_local_ipv4 && b.host_port == g_port) continue;
+        if (g_role == NET_ROLE_HOST && g_transport == NET_TRANSPORT_UDP && ip == g_local_ipv4 && b.host_port == g_port) continue;
 
         int slot = -1;
         for (int i = 0; i < COOP_MAX_LAN_HOSTS; i++) {
@@ -849,7 +1063,6 @@ static void poll_lan_discovery_locked(double now, const NetLocalState *local) {
         }
     }
 
-    // Expire stale LAN hosts after 5s
     for (int i = 0; i < COOP_MAX_LAN_HOSTS; i++) {
         if (g_lan_hosts[i].valid && (now - g_lan_hosts[i].last_seen) > 5.0) {
             g_lan_hosts[i].valid = false;
@@ -864,6 +1077,195 @@ typedef struct {
     char from_name[COOP_NAME_LEN];
 } PendingDispatch;
 
+static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
+                                      const struct sockaddr_in *udp_from, uint8_t relay_slot,
+                                      PendingDispatch dispatches[8], int *ndispatch) {
+    if (r < (int)sizeof(PktHeader)) return;
+    const PktHeader *h = (const PktHeader *)buf;
+    if (h->magic != COOP_MAGIC || h->version != COOP_PROTO_V) return;
+    g_rx_pkts++;
+
+    if (g_role == NET_ROLE_HOST) {
+        if (h->type == PKT_HELLO && r >= (int)sizeof(PktHello)) {
+            const PktHello *hello = (const PktHello *)buf;
+            RemotePeer *p = find_peer_by_origin(udp_from, relay_slot);
+            bool is_new = false;
+            if (!p) {
+                p = alloc_peer(0);
+                is_new = true;
+            }
+            if (p) {
+                if (udp_from) p->addr = *udp_from;
+                p->relay_slot = relay_slot;
+                p->last_seen = now;
+                strncpy(p->name, hello->name[0] ? hello->name : "Guest", COOP_NAME_LEN - 1);
+                strncpy(p->stage, hello->stage, COOP_STAGE_LEN - 1);
+
+                PktWelcome w;
+                memset(&w, 0, sizeof(w));
+                w.h.magic = COOP_MAGIC;
+                w.h.version = COOP_PROTO_V;
+                w.h.type = PKT_WELCOME;
+                w.h.peer_id = 1;
+                w.assigned_id = p->peer_id;
+                strncpy(w.host_name, g_local_name, COOP_NAME_LEN - 1);
+                strncpy(w.host_stage, g_last_stage, COOP_STAGE_LEN - 1);
+                send_to_origin_locked(udp_from, relay_slot, &w, sizeof(w));
+
+                if (is_new) {
+                    set_toast_locked("%s joined the session (peer #%u)", p->name, (unsigned)p->peer_id);
+                }
+            }
+        } else if (h->type == PKT_POSE && r >= (int)sizeof(PktPose)) {
+            RemotePeer *p = find_peer_by_origin(udp_from, relay_slot);
+            if (p) {
+                p->last_seen = now;
+                PktPose relay = *(const PktPose *)buf;
+                relay.h.peer_id = p->peer_id;
+                push_pose_sample(p, now, &relay);
+                for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
+                    if (g_peers[i].active && g_peers[i].peer_id != p->peer_id) {
+                        send_to_peer_locked(&g_peers[i], &relay, sizeof(relay));
+                    }
+                }
+            }
+        } else if (h->type == PKT_EVENT && r >= (int)sizeof(PktEvent)) {
+            RemotePeer *p = find_peer_by_origin(udp_from, relay_slot);
+            if (p) {
+                p->last_seen = now;
+                const PktEvent *ev = (const PktEvent *)buf;
+                PktAck ack = { { COOP_MAGIC, COOP_PROTO_V, PKT_ACK, 1, 0, 0 }, ev->h.seq };
+                send_to_origin_locked(udp_from, relay_slot, &ack, sizeof(ack));
+
+                if (!event_already_seen(p->peer_id, ev->h.seq)) {
+                    if (ev->evt_type == EVT_STAGE_CHANGE) {
+                        strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
+                    } else if ((ev->evt_type == EVT_SHINE_GOT || ev->evt_type == EVT_CHECKPOINT_GOT) && *ndispatch < 8) {
+                        int idx = (*ndispatch)++;
+                        dispatches[idx].evt_type = ev->evt_type;
+                        strncpy(dispatches[idx].stage, ev->stage, COOP_STAGE_LEN - 1);
+                        strncpy(dispatches[idx].obj_id, ev->obj_id, COOP_OBJID_LEN - 1);
+                        strncpy(dispatches[idx].from_name, p->name, COOP_NAME_LEN - 1);
+                        if (ev->evt_type == EVT_SHINE_GOT) g_synced_shines++;
+                        else g_synced_checkpoints++;
+                    }
+                    broadcast_event_locked(ev->evt_type, ev->stage, ev->obj_id, p->peer_id, p->name);
+                }
+            }
+        } else if (h->type == PKT_ACK && r >= (int)sizeof(PktAck)) {
+            const PktAck *ack = (const PktAck *)buf;
+            for (int i = 0; i < MAX_PENDING_RELIABLE; i++) {
+                if (g_rel_out[i].active && g_rel_out[i].seq == ack->ack_seq) {
+                    g_rel_out[i].active = false;
+                }
+            }
+        } else if (h->type == PKT_PING && r >= (int)sizeof(PktPingPong)) {
+            RemotePeer *p = find_peer_by_origin(udp_from, relay_slot);
+            if (p) p->last_seen = now;
+            PktPingPong pong = *(const PktPingPong *)buf;
+            pong.h.type = PKT_PONG;
+            pong.h.peer_id = 1;
+            send_to_origin_locked(udp_from, relay_slot, &pong, sizeof(pong));
+        } else if (h->type == PKT_BYE) {
+            RemotePeer *p = find_peer_by_origin(udp_from, relay_slot);
+            if (p) {
+                set_toast_locked("%s left the session", p->name);
+                p->active = false;
+            }
+        }
+    } else if (g_role == NET_ROLE_CLIENT) {
+        g_host_last_seen = now;
+        if (h->type == PKT_WELCOME && r >= (int)sizeof(PktWelcome)) {
+            const PktWelcome *w = (const PktWelcome *)buf;
+            bool first = !g_client_connected;
+            g_client_connected = true;
+            g_local_id = w->assigned_id;
+            RemotePeer *host_p = find_peer_by_id(1);
+            if (!host_p) host_p = alloc_peer(1);
+            if (host_p) {
+                host_p->last_seen = now;
+                strncpy(host_p->name, w->host_name[0] ? w->host_name : "Host", COOP_NAME_LEN - 1);
+                strncpy(host_p->stage, w->host_stage, COOP_STAGE_LEN - 1);
+            }
+            snprintf(g_status, sizeof(g_status), "Connected to %s (ID #%u)",
+                     w->host_name[0] ? w->host_name : "Host", (unsigned)g_local_id);
+            if (first) {
+                set_toast_locked("Connected to %s!", w->host_name[0] ? w->host_name : "Host");
+                if (g_last_stage[0]) {
+                    broadcast_event_locked(EVT_STAGE_CHANGE, g_last_stage, "", 0, NULL);
+                }
+            }
+        } else if (h->type == PKT_POSE && r >= (int)sizeof(PktPose)) {
+            const PktPose *pose = (const PktPose *)buf;
+            if (pose->h.peer_id != 0 && pose->h.peer_id != g_local_id) {
+                RemotePeer *p = find_peer_by_id(pose->h.peer_id);
+                if (!p) {
+                    p = alloc_peer(pose->h.peer_id);
+                    if (p) snprintf(p->name, COOP_NAME_LEN, "Player %u", (unsigned)pose->h.peer_id);
+                }
+                if (p) {
+                    p->last_seen = now;
+                    push_pose_sample(p, now, pose);
+                }
+            }
+        } else if (h->type == PKT_PEER_INFO && r >= (int)sizeof(PktPeerInfo)) {
+            const PktPeerInfo *pi = (const PktPeerInfo *)buf;
+            if (pi->target_id != 0 && pi->target_id != g_local_id) {
+                RemotePeer *p = find_peer_by_id(pi->target_id);
+                if (!pi->alive) {
+                    if (p) p->active = false;
+                } else {
+                    if (!p) p = alloc_peer(pi->target_id);
+                    if (p) {
+                        p->last_seen = now;
+                        p->rtt_ms = pi->rtt_ms;
+                        if (pi->name[0]) strncpy(p->name, pi->name, COOP_NAME_LEN - 1);
+                        if (pi->stage[0]) strncpy(p->stage, pi->stage, COOP_STAGE_LEN - 1);
+                    }
+                }
+            }
+        } else if (h->type == PKT_EVENT && r >= (int)sizeof(PktEvent)) {
+            const PktEvent *ev = (const PktEvent *)buf;
+            PktAck ack = { { COOP_MAGIC, COOP_PROTO_V, PKT_ACK, g_local_id, 0, 0 }, ev->h.seq };
+            send_to_host_locked(&ack, sizeof(ack));
+            if (!event_already_seen(ev->origin_id, ev->h.seq)) {
+                if (ev->evt_type == EVT_STAGE_CHANGE) {
+                    RemotePeer *p = find_peer_by_id(ev->origin_id);
+                    if (p) strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
+                } else if ((ev->evt_type == EVT_SHINE_GOT || ev->evt_type == EVT_CHECKPOINT_GOT) && *ndispatch < 8) {
+                    int idx = (*ndispatch)++;
+                    dispatches[idx].evt_type = ev->evt_type;
+                    strncpy(dispatches[idx].stage, ev->stage, COOP_STAGE_LEN - 1);
+                    strncpy(dispatches[idx].obj_id, ev->obj_id, COOP_OBJID_LEN - 1);
+                    strncpy(dispatches[idx].from_name, ev->from_name, COOP_NAME_LEN - 1);
+                    if (ev->evt_type == EVT_SHINE_GOT) g_synced_shines++;
+                    else g_synced_checkpoints++;
+                }
+            }
+        } else if (h->type == PKT_ACK && r >= (int)sizeof(PktAck)) {
+            const PktAck *ack = (const PktAck *)buf;
+            for (int i = 0; i < MAX_PENDING_RELIABLE; i++) {
+                if (g_rel_out[i].active && g_rel_out[i].seq == ack->ack_seq) {
+                    g_rel_out[i].active = false;
+                }
+            }
+        } else if (h->type == PKT_PONG && r >= (int)sizeof(PktPingPong)) {
+            const PktPingPong *pong = (const PktPingPong *)buf;
+            uint64_t now_us = (uint64_t)(now * 1000000.0);
+            if (now_us >= pong->timestamp_us) {
+                g_client_rtt_ms = (uint32_t)((now_us - pong->timestamp_us) / 1000ULL);
+                RemotePeer *hp = find_peer_by_id(1);
+                if (hp) hp->rtt_ms = g_client_rtt_ms;
+            }
+        } else if (h->type == PKT_BYE) {
+            g_client_connected = false;
+            snprintf(g_status, sizeof(g_status), "Host closed the session");
+            set_toast_locked("Host disconnected");
+            memset(g_peers, 0, sizeof(g_peers));
+        }
+    }
+}
+
 void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
     ensure_net_cs();
     double now = net_now_sec();
@@ -875,9 +1277,34 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
 
     poll_lan_discovery_locked(now, local);
 
-    if (g_role == NET_ROLE_OFFLINE || g_sock == INVALID_SOCKET) {
+    if (g_role == NET_ROLE_OFFLINE) {
         LeaveCriticalSection(&g_net_cs);
         return;
+    }
+
+    bool transport_ready = false;
+    if (g_transport == NET_TRANSPORT_UDP) {
+        transport_ready = (g_sock != INVALID_SOCKET);
+    } else if (g_transport == NET_TRANSPORT_RELAY) {
+        char rstatus[96] = {0};
+        RelayState rst = relay_get_state(rstatus);
+        transport_ready = (rst == RELAY_CONNECTED);
+        if (rst == RELAY_ERROR) {
+            snprintf(g_status, sizeof(g_status), "%s", rstatus);
+        } else if (rst == RELAY_CONNECTED && g_role == NET_ROLE_HOST) {
+            snprintf(g_status, sizeof(g_status), "Online Room %s Ready!", g_room_code);
+        }
+    }
+
+    if (!transport_ready) {
+        LeaveCriticalSection(&g_net_cs);
+        return;
+    }
+
+    // Periodic STUN keepalive & public IP discovery while hosting Direct UDP
+    if (g_role == NET_ROLE_HOST && g_transport == NET_TRANSPORT_UDP && (now - g_last_stun_send) >= 15.0) {
+        g_last_stun_send = now;
+        stun_send_probe(g_sock);
     }
 
     // Track local stage changes
@@ -897,199 +1324,47 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
         hello.h.type = PKT_HELLO;
         strncpy(hello.name, g_local_name, sizeof(hello.name) - 1);
         if (local && local->stage[0]) strncpy(hello.stage, local->stage, sizeof(hello.stage) - 1);
-        send_raw(&hello, sizeof(hello), &g_host_addr);
+        send_to_host_locked(&hello, sizeof(hello));
     }
 
-    // Drain incoming UDP packets
+    // Drain incoming packets from active transport
     uint8_t buf[512];
-    for (int iter = 0; iter < 64; iter++) {
-        struct sockaddr_in from;
-        int fromlen = sizeof(from);
-        int r = recvfrom(g_sock, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &fromlen);
-        if (r < (int)sizeof(PktHeader)) break;
+    if (g_transport == NET_TRANSPORT_UDP) {
+        for (int iter = 0; iter < 64; iter++) {
+            struct sockaddr_in from;
+            int fromlen = sizeof(from);
+            int r = recvfrom(g_sock, (char *)buf, sizeof(buf), 0, (struct sockaddr *)&from, &fromlen);
+            if (r <= 0) break;
 
-        const PktHeader *h = (const PktHeader *)buf;
-        if (h->magic != COOP_MAGIC || h->version != COOP_PROTO_V) continue;
-        g_rx_pkts++;
-
-        if (g_role == NET_ROLE_HOST) {
-            if (h->type == PKT_HELLO && r >= (int)sizeof(PktHello)) {
-                const PktHello *hello = (const PktHello *)buf;
-                RemotePeer *p = find_peer_by_addr(&from);
-                bool is_new = false;
-                if (!p) {
-                    p = alloc_peer(0);
-                    is_new = true;
-                }
-                if (p) {
-                    p->addr = from;
-                    p->last_seen = now;
-                    strncpy(p->name, hello->name[0] ? hello->name : "Guest", COOP_NAME_LEN - 1);
-                    strncpy(p->stage, hello->stage, COOP_STAGE_LEN - 1);
-
-                    PktWelcome w;
-                    memset(&w, 0, sizeof(w));
-                    w.h.magic = COOP_MAGIC;
-                    w.h.version = COOP_PROTO_V;
-                    w.h.type = PKT_WELCOME;
-                    w.h.peer_id = 1;
-                    w.assigned_id = p->peer_id;
-                    strncpy(w.host_name, g_local_name, COOP_NAME_LEN - 1);
-                    strncpy(w.host_stage, g_last_stage, COOP_STAGE_LEN - 1);
-                    send_raw(&w, sizeof(w), &from);
-
-                    if (is_new) {
-                        set_toast_locked("%s joined the session (peer #%u)", p->name, (unsigned)p->peer_id);
+            if (stun_is_packet(buf, r)) {
+                uint32_t sip = 0;
+                uint16_t sport = 0;
+                if (stun_parse_binding_response(buf, r, &sip, &sport)) {
+                    bool first = (g_stun_ipv4 == 0);
+                    g_stun_ipv4 = sip;
+                    g_stun_port = sport;
+                    if (first) {
+                        char scode[16];
+                        net_encode_join_code(sip, sport, scode);
+                        coop_log("[stun] public endpoint %u.%u.%u.%u:%u (Join Code %s)",
+                                 (sip >> 24) & 0xFF, (sip >> 16) & 0xFF, (sip >> 8) & 0xFF, sip & 0xFF,
+                                 (unsigned)sport, scode);
                     }
                 }
-            } else if (h->type == PKT_POSE && r >= (int)sizeof(PktPose)) {
-                RemotePeer *p = find_peer_by_addr(&from);
-                if (p) {
-                    p->last_seen = now;
-                    PktPose relay = *(const PktPose *)buf;
-                    relay.h.peer_id = p->peer_id;
-                    push_pose_sample(p, now, &relay);
-                    // Relay pose to all other peers
-                    for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
-                        if (g_peers[i].active && g_peers[i].peer_id != p->peer_id) {
-                            send_raw(&relay, sizeof(relay), &g_peers[i].addr);
-                        }
-                    }
-                }
-            } else if (h->type == PKT_EVENT && r >= (int)sizeof(PktEvent)) {
-                RemotePeer *p = find_peer_by_addr(&from);
-                if (p) {
-                    p->last_seen = now;
-                    const PktEvent *ev = (const PktEvent *)buf;
-                    PktAck ack = { { COOP_MAGIC, COOP_PROTO_V, PKT_ACK, 1, 0, 0 }, ev->h.seq };
-                    send_raw(&ack, sizeof(ack), &from);
-
-                    if (!event_already_seen(p->peer_id, ev->h.seq)) {
-                        if (ev->evt_type == EVT_STAGE_CHANGE) {
-                            strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
-                        } else if ((ev->evt_type == EVT_SHINE_GOT || ev->evt_type == EVT_CHECKPOINT_GOT) && ndispatch < 8) {
-                            dispatches[ndispatch].evt_type = ev->evt_type;
-                            strncpy(dispatches[ndispatch].stage, ev->stage, COOP_STAGE_LEN - 1);
-                            strncpy(dispatches[ndispatch].obj_id, ev->obj_id, COOP_OBJID_LEN - 1);
-                            strncpy(dispatches[ndispatch].from_name, p->name, COOP_NAME_LEN - 1);
-                            ndispatch++;
-                            if (ev->evt_type == EVT_SHINE_GOT) g_synced_shines++;
-                            else g_synced_checkpoints++;
-                        }
-                        // Relay event to all other peers
-                        broadcast_event_locked(ev->evt_type, ev->stage, ev->obj_id, p->peer_id, p->name);
-                    }
-                }
-            } else if (h->type == PKT_ACK && r >= (int)sizeof(PktAck)) {
-                const PktAck *ack = (const PktAck *)buf;
-                for (int i = 0; i < MAX_PENDING_RELIABLE; i++) {
-                    if (g_rel_out[i].active && g_rel_out[i].seq == ack->ack_seq) {
-                        g_rel_out[i].active = false;
-                    }
-                }
-            } else if (h->type == PKT_PING && r >= (int)sizeof(PktPingPong)) {
-                RemotePeer *p = find_peer_by_addr(&from);
-                if (p) p->last_seen = now;
-                PktPingPong pong = *(const PktPingPong *)buf;
-                pong.h.type = PKT_PONG;
-                pong.h.peer_id = 1;
-                send_raw(&pong, sizeof(pong), &from);
-            } else if (h->type == PKT_BYE) {
-                RemotePeer *p = find_peer_by_addr(&from);
-                if (p) {
-                    set_toast_locked("%s left the session", p->name);
-                    p->active = false;
-                }
+                continue;
             }
-        } else if (g_role == NET_ROLE_CLIENT) {
-            g_host_last_seen = now;
-            if (h->type == PKT_WELCOME && r >= (int)sizeof(PktWelcome)) {
-                const PktWelcome *w = (const PktWelcome *)buf;
-                bool first = !g_client_connected;
-                g_client_connected = true;
-                g_local_id = w->assigned_id;
-                RemotePeer *host_p = find_peer_by_id(1);
-                if (!host_p) host_p = alloc_peer(1);
-                if (host_p) {
-                    host_p->last_seen = now;
-                    strncpy(host_p->name, w->host_name[0] ? w->host_name : "Host", COOP_NAME_LEN - 1);
-                    strncpy(host_p->stage, w->host_stage, COOP_STAGE_LEN - 1);
-                }
-                snprintf(g_status, sizeof(g_status), "Connected to %s (ID #%u)",
-                         w->host_name[0] ? w->host_name : "Host", (unsigned)g_local_id);
-                if (first) {
-                    set_toast_locked("Connected to %s!", w->host_name[0] ? w->host_name : "Host");
-                    if (g_last_stage[0]) {
-                        broadcast_event_locked(EVT_STAGE_CHANGE, g_last_stage, "", 0, NULL);
-                    }
-                }
-            } else if (h->type == PKT_POSE && r >= (int)sizeof(PktPose)) {
-                const PktPose *pose = (const PktPose *)buf;
-                if (pose->h.peer_id != 0 && pose->h.peer_id != g_local_id) {
-                    RemotePeer *p = find_peer_by_id(pose->h.peer_id);
-                    if (!p) {
-                        p = alloc_peer(pose->h.peer_id);
-                        if (p) snprintf(p->name, COOP_NAME_LEN, "Player %u", (unsigned)pose->h.peer_id);
-                    }
-                    if (p) {
-                        p->last_seen = now;
-                        push_pose_sample(p, now, pose);
-                    }
-                }
-            } else if (h->type == PKT_PEER_INFO && r >= (int)sizeof(PktPeerInfo)) {
-                const PktPeerInfo *pi = (const PktPeerInfo *)buf;
-                if (pi->target_id != 0 && pi->target_id != g_local_id) {
-                    RemotePeer *p = find_peer_by_id(pi->target_id);
-                    if (!pi->alive) {
-                        if (p) p->active = false;
-                    } else {
-                        if (!p) p = alloc_peer(pi->target_id);
-                        if (p) {
-                            p->last_seen = now;
-                            p->rtt_ms = pi->rtt_ms;
-                            if (pi->name[0]) strncpy(p->name, pi->name, COOP_NAME_LEN - 1);
-                            if (pi->stage[0]) strncpy(p->stage, pi->stage, COOP_STAGE_LEN - 1);
-                        }
-                    }
-                }
-            } else if (h->type == PKT_EVENT && r >= (int)sizeof(PktEvent)) {
-                const PktEvent *ev = (const PktEvent *)buf;
-                PktAck ack = { { COOP_MAGIC, COOP_PROTO_V, PKT_ACK, g_local_id, 0, 0 }, ev->h.seq };
-                send_raw(&ack, sizeof(ack), &g_host_addr);
-                if (!event_already_seen(ev->origin_id, ev->h.seq)) {
-                    if (ev->evt_type == EVT_STAGE_CHANGE) {
-                        RemotePeer *p = find_peer_by_id(ev->origin_id);
-                        if (p) strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
-                    } else if ((ev->evt_type == EVT_SHINE_GOT || ev->evt_type == EVT_CHECKPOINT_GOT) && ndispatch < 8) {
-                        dispatches[ndispatch].evt_type = ev->evt_type;
-                        strncpy(dispatches[ndispatch].stage, ev->stage, COOP_STAGE_LEN - 1);
-                        strncpy(dispatches[ndispatch].obj_id, ev->obj_id, COOP_OBJID_LEN - 1);
-                        strncpy(dispatches[ndispatch].from_name, ev->from_name, COOP_NAME_LEN - 1);
-                        ndispatch++;
-                        if (ev->evt_type == EVT_SHINE_GOT) g_synced_shines++;
-                        else g_synced_checkpoints++;
-                    }
-                }
-            } else if (h->type == PKT_ACK && r >= (int)sizeof(PktAck)) {
-                const PktAck *ack = (const PktAck *)buf;
-                for (int i = 0; i < MAX_PENDING_RELIABLE; i++) {
-                    if (g_rel_out[i].active && g_rel_out[i].seq == ack->ack_seq) {
-                        g_rel_out[i].active = false;
-                    }
-                }
-            } else if (h->type == PKT_PONG && r >= (int)sizeof(PktPingPong)) {
-                const PktPingPong *pong = (const PktPingPong *)buf;
-                uint64_t now_us = (uint64_t)(now * 1000000.0);
-                if (now_us >= pong->timestamp_us) {
-                    g_client_rtt_ms = (uint32_t)((now_us - pong->timestamp_us) / 1000ULL);
-                    RemotePeer *hp = find_peer_by_id(1);
-                    if (hp) hp->rtt_ms = g_client_rtt_ms;
-                }
-            } else if (h->type == PKT_BYE) {
-                g_client_connected = false;
-                snprintf(g_status, sizeof(g_status), "Host closed the session");
-                set_toast_locked("Host disconnected");
-                memset(g_peers, 0, sizeof(g_peers));
+            handle_odcp_packet_locked(buf, r, now, &from, 0, dispatches, &ndispatch);
+        }
+    } else if (g_transport == NET_TRANSPORT_RELAY) {
+        for (int iter = 0; iter < 64; iter++) {
+            int r = relay_pop_rx(buf, sizeof(buf));
+            if (r <= 0) break;
+            if (g_role == NET_ROLE_HOST) {
+                if (r < 1 + (int)sizeof(PktHeader)) continue;
+                uint8_t slot = buf[0];
+                handle_odcp_packet_locked(buf + 1, r - 1, now, NULL, slot, dispatches, &ndispatch);
+            } else {
+                handle_odcp_packet_locked(buf, r, now, NULL, 0, dispatches, &ndispatch);
             }
         }
     }
@@ -1111,16 +1386,16 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
             strncpy(pkt.anim, local->anim[0] ? local->anim : "Wait", COOP_ANIM_LEN - 1);
 
             if (g_role == NET_ROLE_CLIENT) {
-                send_raw(&pkt, sizeof(pkt), &g_host_addr);
+                send_to_host_locked(&pkt, sizeof(pkt));
             } else {
                 for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
-                    if (g_peers[i].active) send_raw(&pkt, sizeof(pkt), &g_peers[i].addr);
+                    if (g_peers[i].active) send_to_peer_locked(&g_peers[i], &pkt, sizeof(pkt));
                 }
             }
         }
     }
 
-    // Host broadcasts roster metadata every 1.0s so every client knows peer names & stages
+    // Host broadcasts roster metadata every 1.0s
     if (g_role == NET_ROLE_HOST && (now - g_last_peerinfo_send) >= 1.0) {
         g_last_peerinfo_send = now;
         PktPeerInfo host_info;
@@ -1136,7 +1411,7 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
 
         for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
             if (!g_peers[i].active) continue;
-            send_raw(&host_info, sizeof(host_info), &g_peers[i].addr);
+            send_to_peer_locked(&g_peers[i], &host_info, sizeof(host_info));
             for (int j = 0; j < COOP_MAX_REMOTE_PEERS; j++) {
                 if (i == j || !g_peers[j].active) continue;
                 PktPeerInfo pi;
@@ -1150,7 +1425,7 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
                 pi.rtt_ms = (uint16_t)g_peers[j].rtt_ms;
                 strncpy(pi.name, g_peers[j].name, COOP_NAME_LEN - 1);
                 strncpy(pi.stage, g_peers[j].stage, COOP_STAGE_LEN - 1);
-                send_raw(&pi, sizeof(pi), &g_peers[i].addr);
+                send_to_peer_locked(&g_peers[i], &pi, sizeof(pi));
             }
         }
     }
@@ -1165,7 +1440,7 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
         ping.h.type = PKT_PING;
         ping.h.peer_id = g_local_id;
         ping.timestamp_us = (uint64_t)(now * 1000000.0);
-        send_raw(&ping, sizeof(ping), &g_host_addr);
+        send_to_host_locked(&ping, sizeof(ping));
     }
 
     // Resend unacked reliable events every 150ms
@@ -1177,10 +1452,10 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
             } else {
                 g_rel_out[i].last_send = now;
                 if (g_role == NET_ROLE_CLIENT && g_client_connected) {
-                    send_raw(&g_rel_out[i].pkt, sizeof(g_rel_out[i].pkt), &g_host_addr);
+                    send_to_host_locked(&g_rel_out[i].pkt, sizeof(g_rel_out[i].pkt));
                 } else if (g_role == NET_ROLE_HOST) {
                     RemotePeer *p = find_peer_by_id(g_rel_out[i].target_peer);
-                    if (p) send_raw(&g_rel_out[i].pkt, sizeof(g_rel_out[i].pkt), &p->addr);
+                    if (p) send_to_peer_locked(p, &g_rel_out[i].pkt, sizeof(g_rel_out[i].pkt));
                     else g_rel_out[i].active = false;
                 }
             }
@@ -1202,7 +1477,6 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
 
     LeaveCriticalSection(&g_net_cs);
 
-    // Invoke gameplay event callbacks outside g_net_cs to avoid lock inversion
     if (cb) {
         for (int i = 0; i < ndispatch; i++) {
             if (dispatches[i].evt_type == EVT_SHINE_GOT && cb->on_remote_shine) {
@@ -1222,16 +1496,45 @@ void net_get_snapshot(NetSnapshot *out) {
 
     UpnpState upnp;
     upnp_get_state(&upnp);
+    char rstatus[96] = {0};
+    RelayState rst = relay_get_state(rstatus);
 
     EnterCriticalSection(&g_net_cs);
     out->role = g_role;
+    out->transport = g_transport;
     out->client_connected = g_client_connected;
+    out->relay_ready = (rst == RELAY_CONNECTED);
     out->local_peer_id = g_local_id;
     out->port = g_port;
     out->local_ipv4 = g_local_ipv4;
-    out->advertised_ipv4 = (upnp.active && upnp.external_ipv4) ? upnp.external_ipv4 : g_local_ipv4;
     strncpy(out->local_name, g_local_name, COOP_NAME_LEN - 1);
-    net_encode_join_code(out->advertised_ipv4, g_port, out->join_code);
+
+    if (g_transport == NET_TRANSPORT_RELAY) {
+        snprintf(out->join_code, sizeof(out->join_code), "%s", g_room_code);
+        out->public_ip_detected = (rst == RELAY_CONNECTED);
+        snprintf(out->nat_status, sizeof(out->nat_status), "%s",
+                 rst == RELAY_CONNECTED ? "Online Relay Ready (Works Behind Any Router)" : rstatus);
+    } else {
+        // Prefer UPnP external IP + bound port, else STUN external IP + mapped port, else local LAN IP
+        if (upnp.active && upnp.external_ipv4) {
+            out->advertised_ipv4 = upnp.external_ipv4;
+            out->advertised_port = g_port;
+            out->public_ip_detected = true;
+            snprintf(out->nat_status, sizeof(out->nat_status), "Online Ready (Auto UPnP Port Forward)");
+        } else if (g_stun_ipv4 && g_stun_port) {
+            out->advertised_ipv4 = g_stun_ipv4;
+            out->advertised_port = g_stun_port;
+            out->public_ip_detected = true;
+            snprintf(out->nat_status, sizeof(out->nat_status), "Online Ready (Public IP via STUN)");
+        } else {
+            out->advertised_ipv4 = g_local_ipv4;
+            out->advertised_port = g_port;
+            out->public_ip_detected = false;
+            snprintf(out->nat_status, sizeof(out->nat_status), "LAN Ready (Set Relay URL for strict routers)");
+        }
+        net_encode_join_code(out->advertised_ipv4, out->advertised_port, out->join_code);
+    }
+
     strncpy(out->status, g_status, sizeof(out->status) - 1);
     strncpy(out->last_toast, g_toast, sizeof(out->last_toast) - 1);
     out->last_toast_time = g_toast_time;
