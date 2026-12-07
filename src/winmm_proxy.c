@@ -5,6 +5,7 @@
 #include "guest_cpu.h"
 #include "game_v141.h"
 #include "ui_imgui.h"
+#include "net.h"
 
 static HMODULE g_real_winmm = NULL;
 
@@ -61,6 +62,10 @@ static DWORD WINAPI coop_bootstrap_thread(LPVOID unused) {
         return 0;
     }
 
+    // Initialize networking & optional env-var auto-connect
+    net_init();
+    net_check_env_autoconnect();
+
     // Hook ImGui::Render right away so even config/early frames can render HUD
     bool ui_ok = ui_imgui_init();
     coop_log("[boot] ui_imgui_init -> %d", ui_ok ? 1 : 0);
@@ -99,6 +104,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
         HANDLE th = CreateThread(NULL, 0, coop_bootstrap_thread, NULL, 0, NULL);
         if (th) CloseHandle(th);
     } else if (reason == DLL_PROCESS_DETACH) {
+        net_shutdown();
         coop_log_close();
     }
     return TRUE;
