@@ -1,0 +1,10 @@
+LIBRARY winmm
+EXPORTS
+    timeBeginPeriod = coop_timeBeginPeriod
+    timeEndPeriod = coop_timeEndPeriod
+    timeGetTime = coop_timeGetTime
+    timeGetDevCaps = coop_timeGetDevCaps
+    timeKillEvent = coop_timeKillEvent
+    timeSetEvent = coop_timeSetEvent
+    PlaySoundA = coop_PlaySoundA
+    PlaySoundW = coop_PlaySoundW

@@ -1,0 +1,25 @@
+# Build outputs & runtime logs
+build/
+*.dll
+*.exe
+*.o
+*.obj
+*.pdb
+*.lib
+*.a
+*.log
+*.png
+*.ini
+
+# Never commit Nintendo game files, saves, or caches
+extracted/
+romfs/
+exefs/
+save/
+cache/
+backups/
+*.nsp
+*.xci
+*.nca
+*.bin
+*.zst
