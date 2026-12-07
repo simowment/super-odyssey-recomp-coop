@@ -14,7 +14,7 @@
 #include <ctype.h>
 
 #define COOP_MAGIC   0x5043444FU /* "ODCP" */
-#define COOP_PROTO_V 2           /* v0.3.0: adds Cappy pose, WorldState, Enemy/Boss & Coin sync */
+#define COOP_PROTO_V 3           /* v0.4.0: adds Costumes, Captures, Scenario sync */
 
 enum {
     PKT_HELLO      = 1,
@@ -39,6 +39,7 @@ enum {
     EVT_BOSS_NERVE     = 6,
     EVT_COIN_ADD       = 7,
     EVT_COIN_COLLECT   = 8,
+    EVT_COSTUME_CHANGE = 9,
 };
 
 #pragma pack(push, 1)
@@ -55,14 +56,21 @@ typedef struct {
     PktHeader h;
     char name[COOP_NAME_LEN];
     char stage[COOP_STAGE_LEN];
+    int8_t scenario_no;
+    uint8_t pad[3];
+    char body_name[COOP_COSTUME_LEN];
+    char cap_name[COOP_COSTUME_LEN];
 } PktHello;
 
 typedef struct {
     PktHeader h;
     uint8_t assigned_id;
-    uint8_t reserved[3];
+    int8_t host_scenario_no;
+    uint8_t reserved[2];
     char host_name[COOP_NAME_LEN];
     char host_stage[COOP_STAGE_LEN];
+    char host_body[COOP_COSTUME_LEN];
+    char host_cap[COOP_COSTUME_LEN];
 } PktWelcome;
 
 typedef struct {
@@ -75,6 +83,7 @@ typedef struct {
     uint8_t pad[3];
     float cap_pos[3];
     float cap_quat[4];
+    char capture[COOP_CAPTURE_LEN];
 } PktPose;
 
 typedef struct {
@@ -104,8 +113,12 @@ typedef struct {
     uint8_t target_id;
     uint8_t alive;
     uint16_t rtt_ms;
+    int8_t scenario_no;
+    uint8_t pad[3];
     char name[COOP_NAME_LEN];
     char stage[COOP_STAGE_LEN];
+    char body_name[COOP_COSTUME_LEN];
+    char cap_name[COOP_COSTUME_LEN];
 } PktPeerInfo;
 
 typedef struct {
@@ -132,6 +145,7 @@ typedef struct {
     float pos[3];
     float quat[4];
     char anim[COOP_ANIM_LEN];
+    char capture[COOP_CAPTURE_LEN];
     bool cap_active;
     float cap_pos[3];
     float cap_quat[4];
@@ -161,6 +175,9 @@ typedef struct {
     struct sockaddr_in addr;
     char name[COOP_NAME_LEN];
     char stage[COOP_STAGE_LEN];
+    int32_t scenario_no;
+    char body_name[COOP_COSTUME_LEN];
+    char cap_name[COOP_COSTUME_LEN];
     uint32_t rtt_ms;
     double last_seen;
     uint32_t last_pose_seq;
@@ -188,6 +205,9 @@ static struct sockaddr_in g_host_addr;
 
 static char g_local_name[COOP_NAME_LEN] = "Mario";
 static char g_last_stage[COOP_STAGE_LEN] = "";
+static int32_t g_last_scenario = -1;
+static char g_local_body[COOP_COSTUME_LEN] = "Mario";
+static char g_local_cap[COOP_COSTUME_LEN] = "Mario";
 static char g_status[96] = "Offline";
 static char g_toast[128] = "";
 static double g_toast_time = 0.0;
@@ -516,6 +536,8 @@ static void push_pose_sample(RemotePeer *p, double now, const PktPose *pkt) {
     memcpy(s->quat, pkt->quat, sizeof(s->quat));
     strncpy(s->anim, pkt->anim, COOP_ANIM_LEN - 1);
     s->anim[COOP_ANIM_LEN - 1] = '\0';
+    strncpy(s->capture, pkt->capture, COOP_CAPTURE_LEN - 1);
+    s->capture[COOP_CAPTURE_LEN - 1] = '\0';
     s->cap_active = (pkt->cap_active != 0);
     memcpy(s->cap_pos, pkt->cap_pos, sizeof(s->cap_pos));
     memcpy(s->cap_quat, pkt->cap_quat, sizeof(s->cap_quat));
@@ -553,7 +575,8 @@ static void quat_slerp(const float a[4], const float b[4], float t, float out[4]
 }
 
 static bool sample_interpolated_pose(const RemotePeer *p, double now,
-                                     float out_pos[3], float out_quat[4], char out_anim[COOP_ANIM_LEN],
+                                     float out_pos[3], float out_quat[4],
+                                     char out_anim[COOP_ANIM_LEN], char out_capture[COOP_CAPTURE_LEN],
                                      bool *out_cap_active, float out_cap_pos[3], float out_cap_quat[4]) {
     int n = p->sample_count;
     if (n <= 0 || n > POSE_HISTORY) return false;
@@ -567,6 +590,8 @@ static bool sample_interpolated_pose(const RemotePeer *p, double now,
     const PoseSample *latest = ordered[n - 1];
     strncpy(out_anim, latest->anim, COOP_ANIM_LEN - 1);
     out_anim[COOP_ANIM_LEN - 1] = '\0';
+    strncpy(out_capture, latest->capture, COOP_CAPTURE_LEN - 1);
+    out_capture[COOP_CAPTURE_LEN - 1] = '\0';
     *out_cap_active = latest->cap_active;
     memcpy(out_cap_pos, latest->cap_pos, 12);
     memcpy(out_cap_quat, latest->cap_quat, 16);
@@ -1091,6 +1116,21 @@ void net_broadcast_coin_collect(const char *stage, const char *obj_id) {
     LeaveCriticalSection(&g_net_cs);
 }
 
+void net_broadcast_costume(const char *body_name, const char *cap_name) {
+    if (!body_name || !body_name[0]) body_name = "Mario";
+    if (!cap_name || !cap_name[0]) cap_name = "Mario";
+    ensure_net_cs();
+    EnterCriticalSection(&g_net_cs);
+    strncpy(g_local_body, body_name, sizeof(g_local_body) - 1);
+    g_local_body[sizeof(g_local_body) - 1] = '\0';
+    strncpy(g_local_cap, cap_name, sizeof(g_local_cap) - 1);
+    g_local_cap[sizeof(g_local_cap) - 1] = '\0';
+    if (g_role != NET_ROLE_OFFLINE) {
+        broadcast_event_locked(EVT_COSTUME_CHANGE, g_local_body, g_local_cap, 0, 0, 0, NULL);
+    }
+    LeaveCriticalSection(&g_net_cs);
+}
+
 void net_host_broadcast_world_sync(const char *stage, const NetActorSyncItem *items, int count) {
     if (!stage || !stage[0] || !items || count <= 0) return;
     if (count > COOP_MAX_SYNC_ACTORS) count = COOP_MAX_SYNC_ACTORS;
@@ -1235,6 +1275,9 @@ static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
                 p->last_seen = now;
                 strncpy(p->name, hello->name[0] ? hello->name : "Guest", COOP_NAME_LEN - 1);
                 strncpy(p->stage, hello->stage, COOP_STAGE_LEN - 1);
+                p->scenario_no = (int32_t)hello->scenario_no;
+                strncpy(p->body_name, hello->body_name[0] ? hello->body_name : "Mario", COOP_COSTUME_LEN - 1);
+                strncpy(p->cap_name, hello->cap_name[0] ? hello->cap_name : "Mario", COOP_COSTUME_LEN - 1);
 
                 PktWelcome w;
                 memset(&w, 0, sizeof(w));
@@ -1243,8 +1286,11 @@ static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
                 w.h.type = PKT_WELCOME;
                 w.h.peer_id = 1;
                 w.assigned_id = p->peer_id;
+                w.host_scenario_no = (int8_t)g_last_scenario;
                 strncpy(w.host_name, g_local_name, COOP_NAME_LEN - 1);
                 strncpy(w.host_stage, g_last_stage, COOP_STAGE_LEN - 1);
+                strncpy(w.host_body, g_local_body, COOP_COSTUME_LEN - 1);
+                strncpy(w.host_cap, g_local_cap, COOP_COSTUME_LEN - 1);
                 send_to_origin_locked(udp_from, relay_slot, &w, sizeof(w));
 
                 if (is_new) {
@@ -1276,9 +1322,13 @@ static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
                 if (!event_already_seen(p->peer_id, ev->h.seq)) {
                     if (ev->evt_type == EVT_STAGE_CHANGE) {
                         strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
+                        p->scenario_no = (int32_t)ev->u32_val;
                         if (g_last_stage[0] && strcmp(ev->stage, g_last_stage) == 0) {
                             strncpy(joined_stage, g_last_stage, COOP_STAGE_LEN - 1);
                         }
+                    } else if (ev->evt_type == EVT_COSTUME_CHANGE) {
+                        strncpy(p->body_name, ev->stage[0] ? ev->stage : "Mario", COOP_COSTUME_LEN - 1);
+                        strncpy(p->cap_name, ev->obj_id[0] ? ev->obj_id : "Mario", COOP_COSTUME_LEN - 1);
                     } else {
                         record_dispatch(dispatches, ndispatch, ev, p->name);
                     }
@@ -1318,13 +1368,16 @@ static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
                 host_p->last_seen = now;
                 strncpy(host_p->name, w->host_name[0] ? w->host_name : "Host", COOP_NAME_LEN - 1);
                 strncpy(host_p->stage, w->host_stage, COOP_STAGE_LEN - 1);
+                host_p->scenario_no = (int32_t)w->host_scenario_no;
+                strncpy(host_p->body_name, w->host_body[0] ? w->host_body : "Mario", COOP_COSTUME_LEN - 1);
+                strncpy(host_p->cap_name, w->host_cap[0] ? w->host_cap : "Mario", COOP_COSTUME_LEN - 1);
             }
             snprintf(g_status, sizeof(g_status), "Connected to %s (ID #%u)",
                      w->host_name[0] ? w->host_name : "Host", (unsigned)g_local_id);
             if (first) {
                 set_toast_locked("Connected to %s!", w->host_name[0] ? w->host_name : "Host");
                 if (g_last_stage[0]) {
-                    broadcast_event_locked(EVT_STAGE_CHANGE, g_last_stage, "", 0, 0, 0, NULL);
+                    broadcast_event_locked(EVT_STAGE_CHANGE, g_last_stage, "", 0, (uint32_t)g_last_scenario, 0, NULL);
                 }
             }
         } else if (h->type == PKT_POSE && r >= (int)sizeof(PktPose)) {
@@ -1362,8 +1415,11 @@ static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
                     if (p) {
                         p->last_seen = now;
                         p->rtt_ms = pi->rtt_ms;
+                        p->scenario_no = (int32_t)pi->scenario_no;
                         if (pi->name[0]) strncpy(p->name, pi->name, COOP_NAME_LEN - 1);
                         if (pi->stage[0]) strncpy(p->stage, pi->stage, COOP_STAGE_LEN - 1);
+                        if (pi->body_name[0]) strncpy(p->body_name, pi->body_name, COOP_COSTUME_LEN - 1);
+                        if (pi->cap_name[0]) strncpy(p->cap_name, pi->cap_name, COOP_COSTUME_LEN - 1);
                     }
                 }
             }
@@ -1374,7 +1430,16 @@ static void handle_odcp_packet_locked(const uint8_t *buf, int r, double now,
             if (!event_already_seen(ev->origin_id, ev->h.seq)) {
                 if (ev->evt_type == EVT_STAGE_CHANGE) {
                     RemotePeer *p = find_peer_by_id(ev->origin_id);
-                    if (p) strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
+                    if (p) {
+                        strncpy(p->stage, ev->stage, COOP_STAGE_LEN - 1);
+                        p->scenario_no = (int32_t)ev->u32_val;
+                    }
+                } else if (ev->evt_type == EVT_COSTUME_CHANGE) {
+                    RemotePeer *p = find_peer_by_id(ev->origin_id);
+                    if (p) {
+                        strncpy(p->body_name, ev->stage[0] ? ev->stage : "Mario", COOP_COSTUME_LEN - 1);
+                        strncpy(p->cap_name, ev->obj_id[0] ? ev->obj_id : "Mario", COOP_COSTUME_LEN - 1);
+                    }
                 } else {
                     record_dispatch(dispatches, ndispatch, ev, ev->from_name);
                 }
@@ -1444,10 +1509,25 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
         stun_send_probe(g_sock);
     }
 
-    if (local && local->stage[0] && strcmp(g_last_stage, local->stage) != 0) {
+    if (local && local->body_name[0]) {
+        if (strcmp(g_local_body, local->body_name) != 0 ||
+            (local->cap_name[0] && strcmp(g_local_cap, local->cap_name) != 0)) {
+            strncpy(g_local_body, local->body_name, sizeof(g_local_body) - 1);
+            g_local_body[sizeof(g_local_body) - 1] = '\0';
+            if (local->cap_name[0]) {
+                strncpy(g_local_cap, local->cap_name, sizeof(g_local_cap) - 1);
+                g_local_cap[sizeof(g_local_cap) - 1] = '\0';
+            }
+            broadcast_event_locked(EVT_COSTUME_CHANGE, g_local_body, g_local_cap, 0, 0, 0, NULL);
+        }
+    }
+
+    if (local && local->stage[0] &&
+        (strcmp(g_last_stage, local->stage) != 0 || g_last_scenario != local->scenario_no)) {
         strncpy(g_last_stage, local->stage, sizeof(g_last_stage) - 1);
         g_last_stage[sizeof(g_last_stage) - 1] = '\0';
-        broadcast_event_locked(EVT_STAGE_CHANGE, g_last_stage, "", 0, 0, 0, NULL);
+        g_last_scenario = local->scenario_no;
+        broadcast_event_locked(EVT_STAGE_CHANGE, g_last_stage, "", 0, (uint32_t)g_last_scenario, 0, NULL);
     }
 
     if (g_role == NET_ROLE_CLIENT && !g_client_connected && (now - g_last_hello_send) >= 0.4) {
@@ -1459,6 +1539,9 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
         hello.h.type = PKT_HELLO;
         strncpy(hello.name, g_local_name, sizeof(hello.name) - 1);
         if (local && local->stage[0]) strncpy(hello.stage, local->stage, sizeof(hello.stage) - 1);
+        hello.scenario_no = (int8_t)(local ? local->scenario_no : -1);
+        strncpy(hello.body_name, g_local_body, sizeof(hello.body_name) - 1);
+        strncpy(hello.cap_name, g_local_cap, sizeof(hello.cap_name) - 1);
         send_to_host_locked(&hello, sizeof(hello));
     }
 
@@ -1511,6 +1594,7 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
             pkt.cap_active = local->cap_active ? 1 : 0;
             memcpy(pkt.cap_pos, local->cap_pos, sizeof(pkt.cap_pos));
             memcpy(pkt.cap_quat, local->cap_quat, sizeof(pkt.cap_quat));
+            strncpy(pkt.capture, local->capture, COOP_CAPTURE_LEN - 1);
 
             if (g_role == NET_ROLE_CLIENT) {
                 send_to_host_locked(&pkt, sizeof(pkt));
@@ -1533,8 +1617,11 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
         host_info.h.peer_id = 1;
         host_info.target_id = 1;
         host_info.alive = 1;
+        host_info.scenario_no = (int8_t)g_last_scenario;
         strncpy(host_info.name, g_local_name, COOP_NAME_LEN - 1);
         strncpy(host_info.stage, g_last_stage, COOP_STAGE_LEN - 1);
+        strncpy(host_info.body_name, g_local_body, COOP_COSTUME_LEN - 1);
+        strncpy(host_info.cap_name, g_local_cap, COOP_COSTUME_LEN - 1);
 
         for (int i = 0; i < COOP_MAX_REMOTE_PEERS; i++) {
             if (!g_peers[i].active) continue;
@@ -1550,8 +1637,11 @@ void net_tick(const NetLocalState *local, const NetCallbacks *cb) {
                 pi.target_id = g_peers[j].peer_id;
                 pi.alive = 1;
                 pi.rtt_ms = (uint16_t)g_peers[j].rtt_ms;
+                pi.scenario_no = (int8_t)g_peers[j].scenario_no;
                 strncpy(pi.name, g_peers[j].name, COOP_NAME_LEN - 1);
                 strncpy(pi.stage, g_peers[j].stage, COOP_STAGE_LEN - 1);
+                strncpy(pi.body_name, g_peers[j].body_name, COOP_COSTUME_LEN - 1);
+                strncpy(pi.cap_name, g_peers[j].cap_name, COOP_COSTUME_LEN - 1);
                 send_to_peer_locked(&g_peers[i], &pi, sizeof(pi));
             }
         }
@@ -1695,10 +1785,13 @@ void net_get_snapshot(NetSnapshot *out) {
         v->peer_id = g_peers[i].peer_id;
         strncpy(v->name, g_peers[i].name, COOP_NAME_LEN - 1);
         strncpy(v->stage, g_peers[i].stage, COOP_STAGE_LEN - 1);
+        v->scenario_no = g_peers[i].scenario_no;
+        strncpy(v->body_name, g_peers[i].body_name[0] ? g_peers[i].body_name : "Mario", COOP_COSTUME_LEN - 1);
+        strncpy(v->cap_name, g_peers[i].cap_name[0] ? g_peers[i].cap_name : "Mario", COOP_COSTUME_LEN - 1);
         v->rtt_ms = g_peers[i].rtt_ms;
         v->last_seen = g_peers[i].last_seen;
         v->has_pose = sample_interpolated_pose(&g_peers[i], now,
-                                               v->pos, v->quat, v->anim,
+                                               v->pos, v->quat, v->anim, v->capture,
                                                &v->cap_active, v->cap_pos, v->cap_quat);
     }
     out->remote_count = rc;

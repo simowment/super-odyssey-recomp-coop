@@ -23,6 +23,10 @@ void coop_config_load(CoopConfig *out) {
     memset(out, 0, sizeof(*out));
     out->port = 47910;
     out->enable_upnp = true;
+    out->auto_follow_host = true;
+    out->player_bounce = true;
+    out->show_name_tags = true;
+    out->show_map_pins = true;
 
     // Default player name from Windows username (friendly default instead of generic "Mario")
     char uname[64] = {0};
@@ -57,6 +61,14 @@ void coop_config_load(CoopConfig *out) {
                 if (p > 0 && p <= 65535) out->port = (uint16_t)p;
             } else if (strcmp(k, "enable_upnp") == 0) {
                 out->enable_upnp = (atoi(v) != 0);
+            } else if (strcmp(k, "auto_follow_host") == 0) {
+                out->auto_follow_host = (atoi(v) != 0);
+            } else if (strcmp(k, "player_bounce") == 0) {
+                out->player_bounce = (atoi(v) != 0);
+            } else if (strcmp(k, "show_name_tags") == 0) {
+                out->show_name_tags = (atoi(v) != 0);
+            } else if (strcmp(k, "show_map_pins") == 0) {
+                out->show_map_pins = (atoi(v) != 0);
             }
         }
         fclose(f);
@@ -83,5 +95,9 @@ void coop_config_save(const CoopConfig *cfg) {
     fprintf(f, "last_join=%s\n", cfg->last_join);
     fprintf(f, "port=%u\n", (unsigned)cfg->port);
     fprintf(f, "enable_upnp=%d\n", cfg->enable_upnp ? 1 : 0);
+    fprintf(f, "auto_follow_host=%d\n", cfg->auto_follow_host ? 1 : 0);
+    fprintf(f, "player_bounce=%d\n", cfg->player_bounce ? 1 : 0);
+    fprintf(f, "show_name_tags=%d\n", cfg->show_name_tags ? 1 : 0);
+    fprintf(f, "show_map_pins=%d\n", cfg->show_map_pins ? 1 : 0);
     fclose(f);
 }

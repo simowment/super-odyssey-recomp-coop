@@ -11,6 +11,8 @@
 #define COOP_STAGE_LEN          48
 #define COOP_OBJID_LEN          48
 #define COOP_ANIM_LEN           24
+#define COOP_COSTUME_LEN        24
+#define COOP_CAPTURE_LEN        24
 #define COOP_ROOM_CODE_LEN      16
 
 typedef enum {
@@ -30,6 +32,10 @@ typedef struct {
     uint8_t peer_id;
     char name[COOP_NAME_LEN];
     char stage[COOP_STAGE_LEN];
+    int32_t scenario_no;
+    char body_name[COOP_COSTUME_LEN];
+    char cap_name[COOP_COSTUME_LEN];
+    char capture[COOP_CAPTURE_LEN];
     char anim[COOP_ANIM_LEN];
     float pos[3];
     float quat[4];
@@ -95,6 +101,10 @@ typedef struct {
 typedef struct {
     bool in_stage;
     char stage[COOP_STAGE_LEN];
+    int32_t scenario_no;
+    char body_name[COOP_COSTUME_LEN];
+    char cap_name[COOP_COSTUME_LEN];
+    char capture[COOP_CAPTURE_LEN];
     char anim[COOP_ANIM_LEN];
     float pos[3];
     float quat[4];
@@ -145,6 +155,7 @@ void net_broadcast_actor_dead(const char *stage, const char *obj_id);
 void net_broadcast_boss_nerve(const char *stage, const char *obj_id, uint32_t nerve_rva);
 void net_broadcast_coin_add(int32_t amount);
 void net_broadcast_coin_collect(const char *stage, const char *obj_id);
+void net_broadcast_costume(const char *body_name, const char *cap_name);
 
 // Host 10 Hz unreliable broadcast of active Boss + nearby Enemy poses
 void net_host_broadcast_world_sync(const char *stage, const NetActorSyncItem *items, int count);

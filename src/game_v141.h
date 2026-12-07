@@ -9,11 +9,15 @@
 #define SMO141_STAGE_SCENE_CONTROL    (SMO141_MAIN_BASE + 0x472af0ULL)
 #define SMO141_STAGE_SCENE_KILL       (SMO141_MAIN_BASE + 0x472ee0ULL)
 #define SMO141_PLAYER_INIT            (SMO141_MAIN_BASE + 0x3bdc20ULL)
+#define SMO141_PLAYER_GET_BODY_NAME   (SMO141_MAIN_BASE + 0x513600ULL)
+#define SMO141_PLAYER_GET_CAP_NAME    (SMO141_MAIN_BASE + 0x513760ULL)
 #define SMO141_HACK_CAP_INIT          (SMO141_MAIN_BASE + 0x39f810ULL)
 #define SMO141_SHINE_INIT             (SMO141_MAIN_BASE + 0x1b21e0ULL)
 #define SMO141_SHINE_EXE_GOT          (SMO141_MAIN_BASE + 0x1b7970ULL)
 #define SMO141_SET_GOT_SHINE          (SMO141_MAIN_BASE + 0x4d2c50ULL)
+#define SMO141_IS_GOT_SHINE           (SMO141_MAIN_BASE + 0x4d3ae0ULL)
 #define SMO141_GET_GAME_DATA_HOLDER   (SMO141_MAIN_BASE + 0x4d2bb0ULL)
+#define SMO141_GET_SCENARIO_NO        (SMO141_MAIN_BASE + 0x4dcfc0ULL)
 #define SMO141_TRY_CHANGE_NEXT_STAGE  (SMO141_MAIN_BASE + 0x4d2c90ULL)
 #define SMO141_CHANGE_STAGE_INFO_CTOR (SMO141_MAIN_BASE + 0x21c040ULL)
 #define SMO141_ADD_COIN               (SMO141_MAIN_BASE + 0x4d4ee0ULL)
@@ -26,6 +30,10 @@
 #define SMO141_CREATE_PLACEMENT_ACTOR (SMO141_MAIN_BASE + 0x661320ULL)
 #define SMO141_BYAML_TRY_GET_STR      (SMO141_MAIN_BASE + 0x7b54c0ULL)
 #define SMO141_INIT_ACTOR_ARCHIVE     (SMO141_MAIN_BASE + 0x660990ULL)
+#define SMO141_MAP_UPDATE_ICON_POS    (SMO141_MAIN_BASE + 0x1cf6b0ULL)
+#define SMO141_AL_GET_VIEW_MTX        (SMO141_MAIN_BASE + 0x5b3c80ULL)
+#define SMO141_AL_GET_PROJ_MTX        (SMO141_MAIN_BASE + 0x5b3d20ULL)
+#define SMO141_AL_SET_VELOCITY        (SMO141_MAIN_BASE + 0x6653f0ULL)
 #define SMO141_AL_SET_NERVE           (SMO141_MAIN_BASE + 0x6c7b20ULL)
 #define SMO141_AL_IS_FIRST_STEP       (SMO141_MAIN_BASE + 0x6c7cc0ULL)
 #define SMO141_INIT_MARIO_MODEL_ACTOR (SMO141_MAIN_BASE + 0x3e6700ULL)
@@ -51,7 +59,11 @@
 typedef struct {
     bool in_stage;
     char stage_name[64];
+    int32_t scenario_no;
     char anim_name[32];
+    char body_name[24];
+    char cap_name[24];
+    char capture_name[24];
     float pos[3];
     float quat[4];
     uint64_t ticks;
@@ -64,6 +76,14 @@ typedef struct {
     int tracked_enemies;
     int tracked_bosses;
     int tracked_switches;
+    bool has_camera;
+    float view_mtx[12]; // 3x4 row-major
+    float proj_mtx[16]; // 4x4 row-major
+    bool map_open;
+    bool has_map_proj;
+    float map_mtx[8];   // 2x4 row-major (World -> Map normalized, * 1024.0)
+    float map_pan[2];
+    float map_zoom;
 } GameSnapshot;
 
 typedef struct {
@@ -71,6 +91,9 @@ typedef struct {
     float pos[3];
     float quat[4];
     char anim_name[32];
+    char body_name[24];
+    char cap_name[24];
+    char capture_name[24];
     bool cap_active;
     float cap_pos[3];
     float cap_quat[4];
@@ -79,5 +102,6 @@ typedef struct {
 bool game_v141_init(const GameLibTables *tables);
 void game_v141_get_snapshot(GameSnapshot *out);
 void game_v141_set_puppet(int slot, const PuppetTarget *target);
+void game_v141_set_options(bool auto_follow_host, bool player_bounce);
 void game_v141_request_teleport(const float pos[3]);
-void game_v141_request_stage_warp(const char *stage_name);
+void game_v141_request_stage_warp(const char *stage_name, int32_t scenario_no, uint8_t follow_peer_id);

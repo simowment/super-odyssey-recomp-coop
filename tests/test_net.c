@@ -149,11 +149,17 @@ static void test_host_loopback(void) {
     host_sa.sin_addr.s_addr = htonl(0x7F000001U);
 
     #pragma pack(push, 1)
-    struct { uint32_t magic; uint8_t v, type, pid, flags; uint32_t seq; char name[24]; char stage[48]; } hello;
+    struct {
+        uint32_t magic; uint8_t v, type, pid, flags; uint32_t seq;
+        char name[24]; char stage[48];
+        int8_t scenario_no; uint8_t pad[3];
+        char body_name[24]; char cap_name[24];
+    } hello;
     struct {
         uint32_t magic; uint8_t v, type, pid, flags; uint32_t seq;
         uint32_t sh; float pos[3]; float quat[4]; char anim[24];
         uint8_t cap_active; uint8_t pad[3]; float cap_pos[3]; float cap_quat[4];
+        char capture[24];
     } pose;
     struct {
         uint32_t magic; uint8_t v, type, pid, flags; uint32_t seq;
@@ -168,9 +174,12 @@ static void test_host_loopback(void) {
     #pragma pack(pop)
 
     memset(&hello, 0, sizeof(hello));
-    hello.magic = 0x5043444FU; hello.v = 2; hello.type = 1;
+    hello.magic = 0x5043444FU; hello.v = 3; hello.type = 1;
     strcpy(hello.name, "LoopClient");
     strcpy(hello.stage, "CapWorldHomeStage");
+    hello.scenario_no = 2;
+    strcpy(hello.body_name, "MarioMechanic");
+    strcpy(hello.cap_name, "MarioMechanic");
     sendto(cli, (const char *)&hello, sizeof(hello), 0, (struct sockaddr *)&host_sa, sizeof(host_sa));
 
     NetLocalState loc;
@@ -199,20 +208,21 @@ static void test_host_loopback(void) {
     CHECK(got_welcome == 1, "host replied with WELCOME (proto v2)");
     CHECK(g_got_joined_stage == 1, "on_peer_joined_stage fired for late-join sync");
 
-    // Pose with thrown Cappy
+    // Pose with thrown Cappy + active Capture
     memset(&pose, 0, sizeof(pose));
-    pose.magic = 0x5043444FU; pose.v = 2; pose.type = 3; pose.seq = 1;
+    pose.magic = 0x5043444FU; pose.v = 3; pose.type = 3; pose.seq = 1;
     pose.sh = net_hash_str("CapWorldHomeStage");
     pose.pos[0] = 500.0f; pose.pos[1] = -900.0f; pose.pos[2] = 29050.0f; pose.quat[3] = 1.0f;
     strcpy(pose.anim, "Run");
     pose.cap_active = 1;
     pose.cap_pos[0] = 650.0f; pose.cap_pos[1] = -850.0f; pose.cap_pos[2] = 29050.0f;
     pose.cap_quat[3] = 1.0f;
+    strcpy(pose.capture, "Frog");
     sendto(cli, (const char *)&pose, sizeof(pose), 0, (struct sockaddr *)&host_sa, sizeof(host_sa));
 
     // SHINE_GOT + duplicate (verify dedup)
     memset(&ev, 0, sizeof(ev));
-    ev.magic = 0x5043444FU; ev.v = 2; ev.type = 4; ev.seq = 7; ev.etype = 2; ev.oid = 2;
+    ev.magic = 0x5043444FU; ev.v = 3; ev.type = 4; ev.seq = 7; ev.etype = 2; ev.oid = 2;
     strcpy(ev.stage, "CapWorldHomeStage");
     strcpy(ev.obj, "obj123");
     strcpy(ev.from, "LoopClient");
@@ -245,6 +255,9 @@ static void test_host_loopback(void) {
     CHECK(snap.peers[0].has_pose && fabsf(snap.peers[0].pos[0] - 500.0f) < 1.0f, "peer pose received");
     CHECK(snap.peers[0].cap_active && fabsf(snap.peers[0].cap_pos[0] - 650.0f) < 1.0f, "peer Cappy pose received");
     CHECK(strcmp(snap.peers[0].anim, "Run") == 0, "peer anim received");
+    CHECK(strcmp(snap.peers[0].capture, "Frog") == 0, "peer capture received");
+    CHECK(snap.peers[0].scenario_no == 2, "peer scenario_no received");
+    CHECK(strcmp(snap.peers[0].body_name, "MarioMechanic") == 0 && strcmp(snap.peers[0].cap_name, "MarioMechanic") == 0, "peer costume received");
     CHECK(g_got_shine == 1, "SHINE_GOT delivered exactly once (dedup works)");
     CHECK(g_got_sw == 1 && g_last_sw_no == 42 && g_last_sw_on, "EVT_STAGE_SWITCH delivered");
     CHECK(g_got_dead == 1 && strcmp(g_last_obj, "obj555") == 0, "EVT_ACTOR_DEAD delivered");

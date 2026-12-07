@@ -1,5 +1,6 @@
 #include "game_v141.h"
 #include "net.h"
+#include "config.h"
 #include "hook.h"
 #include "coop_log.h"
 #include <windows.h>
@@ -9,9 +10,11 @@
 
 typedef const char *(*pfn_odyssey_stage_name)(void);
 typedef bool (*pfn_odyssey_player_position)(float out[3]);
+typedef bool (*pfn_odyssey_map_open)(void);
 
 static pfn_odyssey_stage_name fn_stage_name = NULL;
 static pfn_odyssey_player_position fn_player_pos = NULL;
+static pfn_odyssey_map_open fn_map_open = NULL;
 
 static GuestFn orig_StageScene_init = NULL;
 static GuestFn orig_StageScene_control = NULL;
@@ -27,6 +30,7 @@ static GuestFn orig_Switch_off = NULL;
 static GuestFn orig_CreatePlacementActor = NULL;
 static GuestFn orig_AddCoin = NULL;
 static GuestFn orig_AddCoinCollect = NULL;
+static GuestFn orig_MapUpdateIconPos = NULL;
 
 // Guest helpers invoked on the game main thread via saved Cpu state
 static GuestFn fn_operator_new = NULL;
@@ -43,8 +47,15 @@ static GuestFn fn_al_set_nerve = NULL;
 static GuestFn fn_al_is_first_step = NULL;
 static GuestFn fn_byaml_try_get_str = NULL;
 static GuestFn fn_get_game_data_holder = NULL;
+static GuestFn fn_get_scenario_no = NULL;
+static GuestFn fn_is_got_shine = NULL;
 static GuestFn fn_change_stage_info_ctor = NULL;
 static GuestFn fn_try_change_next_stage = NULL;
+static GuestFn fn_get_view_mtx = NULL;
+static GuestFn fn_get_proj_mtx = NULL;
+static GuestFn fn_al_set_velocity = NULL;
+static GuestFn fn_player_get_body_name = NULL;
+static GuestFn fn_player_get_cap_name = NULL;
 
 static CRITICAL_SECTION g_state_cs;
 static volatile LONG g_state_cs_init = 0;
@@ -63,6 +74,8 @@ typedef struct {
     uint64_t actor;
     bool is_alive;
     char last_anim[32];
+    char cur_body[24];
+    char cur_cap[24];
     uint64_t cap_actor;
     bool cap_alive;
     PuppetTarget target;
@@ -75,11 +88,24 @@ static PuppetSlot g_puppets[COOP_MAX_PUPPETS];
 //   [128..159] "Id" key string for ByamlIter
 //   [160..167] uint64_t out_ptr for ByamlIter::tryGetStringByKey
 //   [192..207] sead::SafeString { vtable_ptr, "MarioCap" } for initActorWithArchiveName
+//   [256..319] remote puppet body_name string
+//   [320..383] remote puppet cap_name string
+//   [384..399] float vel[3] for al::setVelocity
 static uint64_t g_str_buf = 0;
 
 static bool g_test_puppet_env = false;
 static float g_spawn_offset_x = 0.0f;
 static bool g_spawn_offset_applied = false;
+
+static bool g_opt_auto_follow = true;
+static bool g_opt_player_bounce = true;
+
+// Local costume & movement tracking
+static char g_local_body[24] = "Mario";
+static char g_local_cap[24] = "Mario";
+static bool g_has_prev_pos = false;
+static float g_prev_pos[3] = {0, 0, 0};
+static double g_last_bounce_time = 0.0;
 
 // Track live stage Shines & CheckpointFlags
 #define MAX_STAGE_SHINES 96
@@ -115,11 +141,18 @@ static uint64_t g_switch_director = 0;
 static uint64_t g_local_hackcap = 0;
 static bool g_applying_remote = false;
 static double g_last_world_sync_tx = 0.0;
+static double g_last_map_update_sec = 0.0;
 
+// Teleport, Cross-Stage Warp, Post-Warp Auto-TP & Auto-Follow Host
 static bool g_tp_pending = false;
 static float g_tp_pos[3] = {0, 0, 0};
 static bool g_warp_pending = false;
 static char g_warp_stage[COOP_STAGE_LEN] = {0};
+static int32_t g_warp_scenario = -1;
+static uint8_t g_post_warp_peer_id = 0;
+static int g_post_warp_ticks = 0;
+static char g_last_autofollow_stage[COOP_STAGE_LEN] = {0};
+static double g_last_autofollow_time = 0.0;
 
 static inline bool is_valid_ptr(uint64_t p) {
     return p >= 0x10000000ULL && p < 0x0000800000000000ULL;
@@ -225,7 +258,6 @@ static bool classify_unit_name(const char *u, bool *out_boss, bool *out_enemy, b
         return true;
     }
 
-    // Skip projectiles/effects even if they start with a boss name
     if (strstr(u, "Bullet") || strstr(u, "Beam") || strstr(u, "ShockWave") || strstr(u, "Parts")) {
         return false;
     }
@@ -313,7 +345,6 @@ static bool write_actor_pose(uint64_t actor, const float pos[3], const float qua
 static void read_player_anim(Cpu *c, uint64_t player, char out_anim[32]) {
     out_anim[0] = '\0';
     if (!is_valid_ptr(player) || !fn_get_skl_anim_name) return;
-    // PlayerActorHakoniwa+0x158 -> PlayerModelHolder, +0x10 -> Entry*, +0x98 -> LiveActor*
     uint64_t model_holder = *(const uint64_t *)(uintptr_t)(player + 0x158);
     if (!is_valid_ptr(model_holder)) return;
     uint64_t entry = *(const uint64_t *)(uintptr_t)(model_holder + 0x10);
@@ -334,7 +365,6 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
 
     ensure_str_buf(c);
 
-    // Prepare sead::SafeString for "MarioCap" if GOT vtable is valid
     bool can_spawn_caps = false;
     if (fn_init_actor_archive && is_valid_ptr(g_str_buf)) {
         uint64_t got_val = *(const uint64_t *)(uintptr_t)SMO141_SAFE_STRING_VT_GOT;
@@ -374,6 +404,8 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
         g_puppets[i].actor = actor;
         g_puppets[i].is_alive = false;
         g_puppets[i].last_anim[0] = '\0';
+        strncpy(g_puppets[i].cur_body, "Mario", sizeof(g_puppets[i].cur_body) - 1);
+        strncpy(g_puppets[i].cur_cap, "Mario", sizeof(g_puppets[i].cur_cap) - 1);
         g_puppets[i].cap_actor = cap;
         g_puppets[i].cap_alive = false;
         LeaveCriticalSection(&g_state_cs);
@@ -389,6 +421,17 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
              ready, cap_ready,
              (unsigned long long)g_puppets[0].actor,
              (unsigned long long)g_puppets[0].cap_actor);
+}
+
+static bool is_safe_costume_name(const char *s) {
+    if (!s || !s[0]) return false;
+    if (strncmp(s, "Mario", 5) != 0) return false;
+    for (const char *p = s; *p; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9'))) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // ---------- Remote Gameplay & World-State Application (game main thread) ----------
@@ -532,7 +575,6 @@ static void on_remote_coin_collect_cb(const char *stage, const char *obj_id, con
         PlacedActor *a = &g_placed[i];
         if (a->is_coin_collect && a->id_hash == h && strcmp(a->obj_id, obj_id) == 0) {
             if (!is_actor_dead(a->actor)) {
-                // Self-validate CoinCollect+0x118 -> PlacementId* before calling addCoinCollect
                 uint64_t pid = *(const uint64_t *)(uintptr_t)(a->actor + 0x118);
                 if (is_valid_ptr(pid) && is_valid_ptr(g_game_data_holder) && orig_AddCoinCollect) {
                     uint64_t cid_ptr = *(const uint64_t *)(uintptr_t)(pid + 0x18);
@@ -615,28 +657,66 @@ static void on_remote_world_sync_cb(uint32_t stage_hash, const NetActorSyncItem 
 }
 
 static void on_peer_joined_stage_cb(const char *stage, void *user) {
-    (void)user;
+    Cpu *c = (Cpu *)user;
     if (!stage || !stage[0] || !g_snap.stage_name[0] || strcmp(stage, g_snap.stage_name) != 0) return;
-    if (!is_valid_ptr(g_switch_director)) return;
 
-    int32_t max_sw = *(const int32_t *)(uintptr_t)(g_switch_director + 0x14);
-    uint64_t arr = *(const uint64_t *)(uintptr_t)(g_switch_director + 0x08);
-    if (max_sw <= 0 || max_sw > 512 || !is_valid_ptr(arr)) return;
-
-    int sent = 0;
-    for (int32_t sw = 0; sw < max_sw && sent < 64; sw++) {
-        uint8_t on = *(const uint8_t *)(uintptr_t)(arr + (uint64_t)sw * 16ULL + 8ULL);
-        if (on) {
-            net_broadcast_switch(stage, sw, true);
-            sent++;
+    // 1. Late-join active StageSwitch catch-up
+    int sent_sw = 0;
+    if (is_valid_ptr(g_switch_director)) {
+        int32_t max_sw = *(const int32_t *)(uintptr_t)(g_switch_director + 0x14);
+        uint64_t arr = *(const uint64_t *)(uintptr_t)(g_switch_director + 0x08);
+        if (max_sw > 0 && max_sw <= 512 && is_valid_ptr(arr)) {
+            for (int32_t sw = 0; sw < max_sw && sent_sw < 64; sw++) {
+                uint8_t on = *(const uint8_t *)(uintptr_t)(arr + (uint64_t)sw * 16ULL + 8ULL);
+                if (on) {
+                    net_broadcast_switch(stage, sw, true);
+                    sent_sw++;
+                }
+            }
         }
     }
-    if (sent > 0) {
-        coop_log("[sync] sent %d active StageSwitches to peer joining '%s'", sent, stage);
+
+    // 2. Late-join collected Power Moons catch-up in this stage
+    int sent_moons = 0;
+    if (c && is_valid_ptr(g_game_data_holder) && fn_is_got_shine) {
+        for (int i = 0; i < g_stage_shine_count && sent_moons < 32; i++) {
+            uint64_t shine = g_stage_shines[i];
+            if (!is_valid_ptr(shine)) continue;
+            uint64_t sinfo = *(const uint64_t *)(uintptr_t)(shine + 0x1b8);
+            if (!is_valid_ptr(sinfo)) continue;
+            if ((call_guest(c, fn_is_got_shine, g_game_data_holder, sinfo, 0, 0, 0, 0) & 1ULL) != 0) {
+                uint64_t obj_ptr = *(const uint64_t *)(uintptr_t)(sinfo + 0xa0);
+                char oid[COOP_OBJID_LEN];
+                if (safe_copy_guest_cstr(obj_ptr, oid, sizeof(oid))) {
+                    net_broadcast_shine(stage, oid);
+                    sent_moons++;
+                }
+            }
+        }
+    }
+
+    // 3. Late-join activated CheckpointFlags catch-up in this stage
+    int sent_flags = 0;
+    for (int i = 0; i < g_stage_flag_count && sent_flags < 16; i++) {
+        uint64_t flag = g_stage_flags[i];
+        if (!is_valid_ptr(flag)) continue;
+        if (*(const uint8_t *)(uintptr_t)(flag + 0x134) != 0) {
+            uint64_t obj_ptr = *(const uint64_t *)(uintptr_t)(flag + 0x128);
+            char oid[COOP_OBJID_LEN];
+            if (safe_copy_guest_cstr(obj_ptr, oid, sizeof(oid))) {
+                net_broadcast_checkpoint(stage, oid);
+                sent_flags++;
+            }
+        }
+    }
+
+    if (sent_sw || sent_moons || sent_flags) {
+        coop_log("[sync] late-join catch-up for '%s': %d switches, %d moons, %d flags",
+                 stage, sent_sw, sent_moons, sent_flags);
     }
 }
 
-// ---------- Puppets & World-State Polling ----------
+// ---------- Puppets, Player Bounce & World-State Polling ----------
 
 static void sync_puppets_from_net(const char *local_stage) {
     if (g_test_puppet_env) return;
@@ -657,6 +737,9 @@ static void sync_puppets_from_net(const char *local_stage) {
                 memcpy(tgt.pos, ns.peers[i].pos, sizeof(tgt.pos));
                 memcpy(tgt.quat, ns.peers[i].quat, sizeof(tgt.quat));
                 strncpy(tgt.anim_name, ns.peers[i].anim[0] ? ns.peers[i].anim : "Wait", sizeof(tgt.anim_name) - 1);
+                strncpy(tgt.body_name, ns.peers[i].body_name[0] ? ns.peers[i].body_name : "Mario", sizeof(tgt.body_name) - 1);
+                strncpy(tgt.cap_name, ns.peers[i].cap_name[0] ? ns.peers[i].cap_name : "Mario", sizeof(tgt.cap_name) - 1);
+                strncpy(tgt.capture_name, ns.peers[i].capture, sizeof(tgt.capture_name) - 1);
                 tgt.cap_active = ns.peers[i].cap_active;
                 memcpy(tgt.cap_pos, ns.peers[i].cap_pos, sizeof(tgt.cap_pos));
                 memcpy(tgt.cap_quat, ns.peers[i].cap_quat, sizeof(tgt.cap_quat));
@@ -684,6 +767,7 @@ static void sync_puppet_sub_actors(uint64_t actor, const float pos[3], const flo
 
 static void update_puppets(Cpu *c, const float local_pos[3], const float local_quat[4], const char *local_anim) {
     int active_count = 0;
+    uint64_t init_info = g_snap.actor_init_info;
 
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
         PuppetTarget tgt;
@@ -691,12 +775,15 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
         uint64_t cap_actor = 0;
         bool was_alive = false;
         bool cap_was_alive = false;
+        char cur_body[24], cur_cap[24];
 
         EnterCriticalSection(&g_state_cs);
         actor = g_puppets[i].actor;
         was_alive = g_puppets[i].is_alive;
         cap_actor = g_puppets[i].cap_actor;
         cap_was_alive = g_puppets[i].cap_alive;
+        strncpy(cur_body, g_puppets[i].cur_body, sizeof(cur_body) - 1); cur_body[sizeof(cur_body) - 1] = '\0';
+        strncpy(cur_cap, g_puppets[i].cur_cap, sizeof(cur_cap) - 1); cur_cap[sizeof(cur_cap) - 1] = '\0';
         if (i == 0 && g_test_puppet_env) {
             memset(&tgt, 0, sizeof(tgt));
             tgt.active = true;
@@ -705,14 +792,49 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
             tgt.pos[2] = local_pos[2];
             memcpy(tgt.quat, local_quat, sizeof(tgt.quat));
             strncpy(tgt.anim_name, (local_anim && local_anim[0]) ? local_anim : "Wait", sizeof(tgt.anim_name) - 1);
-            tgt.anim_name[sizeof(tgt.anim_name) - 1] = '\0';
+            strncpy(tgt.body_name, "Mario", sizeof(tgt.body_name) - 1);
+            strncpy(tgt.cap_name, "Mario", sizeof(tgt.cap_name) - 1);
         } else {
             tgt = g_puppets[i].target;
         }
         LeaveCriticalSection(&g_state_cs);
 
+        // Live costume swap when remote peer wears a different Mario outfit
+        if (tgt.active && !tgt.capture_name[0] &&
+            is_safe_costume_name(tgt.body_name) && is_safe_costume_name(tgt.cap_name) &&
+            (strcmp(tgt.body_name, cur_body) != 0 || strcmp(tgt.cap_name, cur_cap) != 0) &&
+            is_valid_ptr(init_info) && fn_operator_new && fn_live_actor_ctor && fn_init_mario_model &&
+            ensure_str_buf(c)) {
+            char *b_dst = (char *)(uintptr_t)(g_str_buf + 256);
+            char *c_dst = (char *)(uintptr_t)(g_str_buf + 320);
+            strncpy(b_dst, tgt.body_name, 63); b_dst[63] = '\0';
+            strncpy(c_dst, tgt.cap_name, 63);  c_dst[63] = '\0';
+
+            uint64_t new_actor = call_guest(c, fn_operator_new, 0x108, 0, 0, 0, 0, 0);
+            if (is_valid_ptr(new_actor)) {
+                call_guest(c, fn_live_actor_ctor, new_actor, SMO141_STR_MARIO, 0, 0, 0, 0);
+                call_guest(c, fn_init_mario_model, new_actor, init_info,
+                           g_str_buf + 256, g_str_buf + 320, 0, 0);
+                if (was_alive && is_valid_ptr(actor) && fn_make_actor_dead) {
+                    call_guest(c, fn_make_actor_dead, actor, 0, 0, 0, 0, 0);
+                }
+                actor = new_actor;
+                was_alive = false;
+                EnterCriticalSection(&g_state_cs);
+                g_puppets[i].actor = new_actor;
+                g_puppets[i].is_alive = false;
+                strncpy(g_puppets[i].cur_body, tgt.body_name, sizeof(g_puppets[i].cur_body) - 1);
+                strncpy(g_puppets[i].cur_cap, tgt.cap_name, sizeof(g_puppets[i].cur_cap) - 1);
+                LeaveCriticalSection(&g_state_cs);
+                coop_log("[puppet] slot %d costume updated -> body='%s' cap='%s'",
+                         i, tgt.body_name, tgt.cap_name);
+            }
+        }
+
+        // Hide Mario body while remote peer is actively capturing an enemy/object (their name tag + map pin follow the capture!)
+        bool show_mario = tgt.active && (tgt.capture_name[0] == '\0');
         if (is_valid_ptr(actor)) {
-            if (tgt.active) {
+            if (show_mario) {
                 active_count++;
                 if (!was_alive && fn_make_actor_alive) {
                     write_actor_pose(actor, tgt.pos, tgt.quat);
@@ -748,7 +870,7 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
                 g_puppets[i].is_alive = false;
                 g_puppets[i].last_anim[0] = '\0';
                 LeaveCriticalSection(&g_state_cs);
-                coop_log("[puppet] slot %d hidden", i);
+                coop_log("[puppet] slot %d hidden%s", i, tgt.capture_name[0] ? " (capturing)" : "");
             }
         }
 
@@ -785,6 +907,66 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
     LeaveCriticalSection(&g_state_cs);
 }
 
+static void tick_player_bounce(Cpu *c, uint64_t player, const float pos[3], bool is_capturing) {
+    if (!g_opt_player_bounce || is_capturing || !is_valid_ptr(player) || !fn_al_set_velocity) {
+        g_has_prev_pos = false;
+        return;
+    }
+    if (!g_has_prev_pos) {
+        memcpy(g_prev_pos, pos, sizeof(g_prev_pos));
+        g_has_prev_pos = true;
+        return;
+    }
+
+    float vx = pos[0] - g_prev_pos[0];
+    float vy = pos[1] - g_prev_pos[1];
+    float vz = pos[2] - g_prev_pos[2];
+    memcpy(g_prev_pos, pos, sizeof(g_prev_pos));
+
+    double now = net_now_sec();
+    if (vy >= 1.5f || (now - g_last_bounce_time) < 0.35) return;
+
+    float bounce_y = 0.0f;
+    for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
+        PuppetTarget tgt;
+        EnterCriticalSection(&g_state_cs);
+        tgt = g_puppets[i].target;
+        LeaveCriticalSection(&g_state_cs);
+        if (!tgt.active) continue;
+
+        // Remote Cappy-Bounce (higher priority & generous radius)
+        if (tgt.cap_active) {
+            float dx = pos[0] - tgt.cap_pos[0];
+            float dy = pos[1] - tgt.cap_pos[1];
+            float dz = pos[2] - tgt.cap_pos[2];
+            if (dx * dx + dz * dz < 95.0f * 95.0f && dy >= -35.0f && dy <= 115.0f) {
+                bounce_y = 30.0f;
+                break;
+            }
+        }
+
+        // Mario Head-Bounce
+        if (!tgt.capture_name[0]) {
+            float dx = pos[0] - tgt.pos[0];
+            float dy = pos[1] - tgt.pos[1];
+            float dz = pos[2] - tgt.pos[2];
+            if (dx * dx + dz * dz < 75.0f * 75.0f && dy >= 85.0f && dy <= 185.0f) {
+                bounce_y = 28.0f;
+                break;
+            }
+        }
+    }
+
+    if (bounce_y > 0.0f && ensure_str_buf(c)) {
+        float *vel = (float *)(uintptr_t)(g_str_buf + 384);
+        vel[0] = vx;
+        vel[1] = bounce_y;
+        vel[2] = vz;
+        call_guest(c, fn_al_set_velocity, player, g_str_buf + 384, 0, 0, 0, 0);
+        g_last_bounce_time = now;
+    }
+}
+
 static void tick_placed_actors_sync(const char *cur_stage, const float local_pos[3]) {
     if (!cur_stage || !cur_stage[0] || g_placed_count == 0) return;
 
@@ -792,7 +974,6 @@ static void tick_placed_actors_sync(const char *cur_stage, const float local_pos
     net_get_snapshot(&ns);
     if (ns.role == NET_ROLE_OFFLINE || ns.remote_count == 0) return;
 
-    // 1. Detect local kills and boss damage/defeat nerve transitions
     for (int i = 0; i < g_placed_count; i++) {
         PlacedActor *a = &g_placed[i];
         if (!a->is_boss && !a->is_enemy) continue;
@@ -821,7 +1002,6 @@ static void tick_placed_actors_sync(const char *cur_stage, const float local_pos
         }
     }
 
-    // 2. Host 10 Hz world-sync broadcast (active bosses + closest nearby enemies)
     if (ns.role != NET_ROLE_HOST) return;
     double now = net_now_sec();
     if (now - g_last_world_sync_tx < 0.10) return;
@@ -831,12 +1011,11 @@ static void tick_placed_actors_sync(const char *cur_stage, const float local_pos
     float dists[COOP_MAX_SYNC_ACTORS];
     int n = 0;
 
-    // Bosses always get top priority
     for (int i = 0; i < g_placed_count && n < COOP_MAX_SYNC_ACTORS; i++) {
         PlacedActor *a = &g_placed[i];
         if (!a->is_boss) continue;
         bool dead = is_actor_dead(a->actor);
-        if (dead && !a->was_alive) continue; // never spawned yet
+        if (dead && !a->was_alive) continue;
         NetActorSyncItem it;
         memset(&it, 0, sizeof(it));
         it.id_hash = a->id_hash;
@@ -850,11 +1029,10 @@ static void tick_placed_actors_sync(const char *cur_stage, const float local_pos
             }
         }
         items[n] = it;
-        dists[n] = -1.0f; // pinned
+        dists[n] = -1.0f;
         n++;
     }
 
-    // Fill remaining slots with closest alive enemies within 3000 units of Host Mario
     const float max_d2 = 3000.0f * 3000.0f;
     for (int i = 0; i < g_placed_count; i++) {
         PlacedActor *a = &g_placed[i];
@@ -896,6 +1074,36 @@ static void tick_placed_actors_sync(const char *cur_stage, const float local_pos
 }
 
 // ---------- Guest Hooks ----------
+
+static void hook_MapUpdateIconPos(Cpu *c) {
+    uint64_t map = c->x[0];
+    orig_MapUpdateIconPos(c);
+
+    if (!is_valid_ptr(map)) return;
+    if (*(const uint8_t *)(uintptr_t)(map + 0x248) == 0) return;
+
+    uint64_t map2d = *(const uint64_t *)(uintptr_t)(map + 0x168);
+    if (!is_valid_ptr(map2d)) return;
+    uint64_t mtx_ptr = *(const uint64_t *)(uintptr_t)(map2d + 0x130);
+    if (!is_valid_ptr(mtx_ptr)) return;
+
+    const float *mtx = (const float *)(uintptr_t)mtx_ptr;
+    float pan_x = *(const float *)(uintptr_t)(map + 0x24c);
+    float pan_y = *(const float *)(uintptr_t)(map + 0x250);
+    float zoom  = *(const float *)(uintptr_t)(map + 0x26c);
+
+    if (zoom > 0.01f && zoom < 20.0f) {
+        g_last_map_update_sec = net_now_sec();
+        ensure_state_cs();
+        EnterCriticalSection(&g_state_cs);
+        g_snap.has_map_proj = true;
+        memcpy(g_snap.map_mtx, mtx, sizeof(g_snap.map_mtx));
+        g_snap.map_pan[0] = pan_x;
+        g_snap.map_pan[1] = pan_y;
+        g_snap.map_zoom = zoom;
+        LeaveCriticalSection(&g_state_cs);
+    }
+}
 
 static void hook_Switch_on(Cpu *c) {
     uint64_t dir = c->x[0];
@@ -965,7 +1173,6 @@ static void hook_CreatePlacementActor(Cpu *c) {
     bool is_boss = false, is_enemy = false, is_cc = false;
     if (!classify_unit_name(uname, &is_boss, &is_enemy, &is_cc)) return;
 
-    // Require valid PoseKeeper & Flags for combat actors
     if ((is_boss || is_enemy) &&
         (!is_valid_ptr(*(const uint64_t *)(uintptr_t)(actor + 0x50)) ||
          !is_valid_ptr(*(const uint64_t *)(uintptr_t)(actor + 0x100)))) {
@@ -1093,6 +1300,7 @@ static void hook_Checkpoint_exeGet(Cpu *c) {
 static void hook_Player_init(Cpu *c) {
     uint64_t player = c->x[0];
     uint64_t info   = c->x[1];
+    uint64_t pinfo  = c->x[2];
     orig_Player_init(c);
 
     if (!is_valid_ptr(g_game_data_holder) && fn_get_game_data_holder && is_valid_ptr(player)) {
@@ -1100,13 +1308,31 @@ static void hook_Player_init(Cpu *c) {
         if (is_valid_ptr(holder)) g_game_data_holder = holder;
     }
 
+    // Read local player's equipped costume (bodyName, capName) from PlayerInitInfo
+    char body[24] = "Mario", cap[24] = "Mario";
+    if (is_valid_ptr(pinfo)) {
+        if (fn_player_get_body_name) {
+            uint64_t bp = call_guest(c, fn_player_get_body_name, pinfo, 0, 0, 0, 0, 0);
+            if (!safe_copy_guest_cstr(bp, body, sizeof(body))) strncpy(body, "Mario", sizeof(body) - 1);
+        }
+        if (fn_player_get_cap_name) {
+            uint64_t cp = call_guest(c, fn_player_get_cap_name, pinfo, 0, 0, 0, 0, 0);
+            if (!safe_copy_guest_cstr(cp, cap, sizeof(cap))) strncpy(cap, "Mario", sizeof(cap) - 1);
+        }
+    }
+    strncpy(g_local_body, body, sizeof(g_local_body) - 1); g_local_body[sizeof(g_local_body) - 1] = '\0';
+    strncpy(g_local_cap, cap, sizeof(g_local_cap) - 1);   g_local_cap[sizeof(g_local_cap) - 1] = '\0';
+
     EnterCriticalSection(&g_state_cs);
     g_snap.player_actor = player;
     g_snap.actor_init_info = info;
+    strncpy(g_snap.body_name, g_local_body, sizeof(g_snap.body_name) - 1);
+    strncpy(g_snap.cap_name, g_local_cap, sizeof(g_snap.cap_name) - 1);
     LeaveCriticalSection(&g_state_cs);
 
-    coop_log("[game] PlayerActorHakoniwa::initPlayer player=%#llx info=%#llx holder=%#llx",
-             (unsigned long long)player, (unsigned long long)info, (unsigned long long)g_game_data_holder);
+    coop_log("[game] PlayerActorHakoniwa::initPlayer player=%#llx holder=%#llx costume=(%s, %s)",
+             (unsigned long long)player, (unsigned long long)g_game_data_holder,
+             g_local_body, g_local_cap);
 
     spawn_puppet_pool(c, info);
 }
@@ -1121,6 +1347,7 @@ static void hook_StageScene_init(Cpu *c) {
     g_switch_director = 0;
     g_local_hackcap = 0;
     g_spawn_offset_applied = false;
+    g_has_prev_pos = false;
     g_str_buf = 0;
 
     EnterCriticalSection(&g_state_cs);
@@ -1133,6 +1360,10 @@ static void hook_StageScene_init(Cpu *c) {
     g_snap.tracked_enemies = 0;
     g_snap.tracked_bosses = 0;
     g_snap.tracked_switches = 0;
+    g_snap.has_camera = false;
+    g_snap.has_map_proj = false;
+    g_snap.map_open = false;
+    g_snap.capture_name[0] = '\0';
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
         g_puppets[i].actor = 0;
         g_puppets[i].is_alive = false;
@@ -1197,13 +1428,79 @@ static void hook_StageScene_control(Cpu *c) {
         }
     }
 
+    const char *sname = fn_stage_name ? fn_stage_name() : NULL;
+    char cur_stage[64] = {0};
+    if (sname && sname[0] && strcmp(sname, "none yet") != 0) {
+        strncpy(cur_stage, sname, sizeof(cur_stage) - 1);
+    }
+
+    // Read current stage scenarioNo once stage name is known
+    int32_t scenario_no = -1;
+    if (cur_stage[0] && is_valid_ptr(g_game_data_holder) && fn_get_scenario_no && ensure_str_buf(c)) {
+        char *dst = (char *)(uintptr_t)g_str_buf;
+        strncpy(dst, cur_stage, 63); dst[63] = '\0';
+        int32_t sc = (int32_t)(uint32_t)call_guest(c, fn_get_scenario_no, g_game_data_holder, g_str_buf, 0, 0, 0, 0);
+        if (sc >= 1 && sc <= 30) scenario_no = sc;
+    }
+
+    // Post-Warp Auto-TP: once the new stage settles (~22 ticks), drop right next to the target friend!
+    if (g_post_warp_peer_id != 0 && cur_stage[0] && is_valid_ptr(player)) {
+        if (++g_post_warp_ticks >= 22) {
+            NetSnapshot ns_pw;
+            net_get_snapshot(&ns_pw);
+            for (int i = 0; i < ns_pw.remote_count; i++) {
+                if (ns_pw.peers[i].peer_id == g_post_warp_peer_id &&
+                    ns_pw.peers[i].has_pose &&
+                    strcmp(ns_pw.peers[i].stage, cur_stage) == 0) {
+                    float dest[3] = { ns_pw.peers[i].pos[0], ns_pw.peers[i].pos[1] + 80.0f, ns_pw.peers[i].pos[2] };
+                    write_actor_pose(player, dest, NULL);
+                    coop_log("[game] post-warp TP right next to '%s' @ (%.1f, %.1f, %.1f)",
+                             ns_pw.peers[i].name, dest[0], dest[1], dest[2]);
+                    g_post_warp_peer_id = 0;
+                    g_post_warp_ticks = 0;
+                    break;
+                }
+            }
+            if (g_post_warp_ticks >= 120) {
+                g_post_warp_peer_id = 0;
+                g_post_warp_ticks = 0;
+            }
+        }
+    }
+
+    // Auto-Follow Host: when Client & enabled, automatically warp if Host enters a different stage
+    if (g_opt_auto_follow && cur_stage[0] && g_snap.ticks >= 45 && !g_warp_pending) {
+        NetSnapshot ns_af;
+        net_get_snapshot(&ns_af);
+        if (ns_af.role == NET_ROLE_CLIENT && ns_af.client_connected) {
+            for (int i = 0; i < ns_af.remote_count; i++) {
+                if (ns_af.peers[i].peer_id == 1 && ns_af.peers[i].stage[0]) {
+                    const char *hstage = ns_af.peers[i].stage;
+                    double now_af = net_now_sec();
+                    if (strcmp(hstage, cur_stage) != 0 &&
+                        (strcmp(hstage, g_last_autofollow_stage) != 0 || (now_af - g_last_autofollow_time) > 6.0)) {
+                        strncpy(g_last_autofollow_stage, hstage, sizeof(g_last_autofollow_stage) - 1);
+                        g_last_autofollow_stage[sizeof(g_last_autofollow_stage) - 1] = '\0';
+                        g_last_autofollow_time = now_af;
+                        coop_log("[game] Auto-Follow Host -> warping to '%s' (scenario=%d)",
+                                 hstage, ns_af.peers[i].scenario_no);
+                        game_v141_request_stage_warp(hstage, ns_af.peers[i].scenario_no, 1);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     // Apply pending cross-stage warp request on game main thread
     bool do_warp = false;
     char warp_target[COOP_STAGE_LEN] = {0};
+    int32_t warp_sc = -1;
     EnterCriticalSection(&g_state_cs);
     if (g_warp_pending) {
         do_warp = true;
         strncpy(warp_target, g_warp_stage, sizeof(warp_target) - 1);
+        warp_sc = g_warp_scenario;
         g_warp_pending = false;
     }
     LeaveCriticalSection(&g_state_cs);
@@ -1217,12 +1514,13 @@ static void hook_StageScene_control(Cpu *c) {
             char *dst = (char *)(uintptr_t)g_str_buf;
             strncpy(dst, warp_target, 63);
             dst[63] = '\0';
+            int32_t sc_arg = (warp_sc >= 1 && warp_sc <= 30) ? warp_sc : -1;
             call_guest7(c, fn_change_stage_info_ctor,
                         info_buf, g_game_data_holder, SMO141_STR_EMPTY, g_str_buf,
-                        0, (uint64_t)(int64_t)-1, 0);
+                        0, (uint64_t)(int64_t)sc_arg, 0);
             uint64_t res = call_guest(c, fn_try_change_next_stage, g_game_data_holder, info_buf, 0, 0, 0, 0);
-            coop_log("[game] Warp to stage '%s' -> tryChangeNextStage=%llu",
-                     warp_target, (unsigned long long)(res & 1ULL));
+            coop_log("[game] Warp to stage '%s' (sc=%d) -> tryChangeNextStage=%llu",
+                     warp_target, sc_arg, (unsigned long long)(res & 1ULL));
         }
     }
 
@@ -1241,28 +1539,50 @@ static void hook_StageScene_control(Cpu *c) {
         coop_log("[game] teleported local Mario to (%.1f, %.1f, %.1f)", tp[0], tp[1], tp[2]);
     }
 
+    // Detect active Capture via PlayerActorHakoniwa+0x208 -> PlayerHackKeeper (+0x70 = mCurrentHackActor, +0x78 = name holder)
+    char capture_name[24] = {0};
+    uint64_t hack_actor = 0;
+    if (is_valid_ptr(player)) {
+        uint64_t hk = *(const uint64_t *)(uintptr_t)(player + 0x208);
+        if (is_valid_ptr(hk)) {
+            uint64_t ha = *(const uint64_t *)(uintptr_t)(hk + 0x70);
+            if (is_valid_ptr(ha)) {
+                hack_actor = ha;
+                uint64_t nh = *(const uint64_t *)(uintptr_t)(hk + 0x78);
+                if (is_valid_ptr(nh)) {
+                    uint64_t nptr = *(const uint64_t *)(uintptr_t)nh;
+                    safe_copy_guest_cstr(nptr, capture_name, sizeof(capture_name));
+                }
+                if (!capture_name[0]) strncpy(capture_name, "Capture", sizeof(capture_name) - 1);
+            }
+        }
+    }
+
     float pos[3] = {0, 0, 0};
     float quat[4] = {0, 0, 0, 1};
-    bool got = read_actor_pose(player, pos, quat);
+    bool got = false;
+    if (is_valid_ptr(hack_actor)) {
+        got = read_actor_pose(hack_actor, pos, quat);
+    }
+    if (!got) {
+        got = read_actor_pose(player, pos, quat);
+    }
     if (!got && fn_player_pos) {
         got = fn_player_pos(pos);
     }
 
     char anim[32] = {0};
-    read_player_anim(c, player, anim);
-
-    const char *sname = fn_stage_name ? fn_stage_name() : NULL;
-    char cur_stage[64] = {0};
-    if (sname && sname[0] && strcmp(sname, "none yet") != 0) {
-        strncpy(cur_stage, sname, sizeof(cur_stage) - 1);
+    if (!is_valid_ptr(hack_actor)) {
+        read_player_anim(c, player, anim);
+    } else {
+        strncpy(anim, "Wait", sizeof(anim) - 1);
     }
 
     // Read local thrown Cappy state via HackCap->mCapModelActor (+0x108)
-    // HackCap itself stays alive while worn; mCapModelActor is alive only while thrown.
     bool cap_active = false;
     float cap_pos[3] = {0, 0, 0};
     float cap_quat[4] = {0, 0, 0, 1};
-    if (is_valid_ptr(g_local_hackcap) && !is_actor_dead(g_local_hackcap)) {
+    if (!is_valid_ptr(hack_actor) && is_valid_ptr(g_local_hackcap) && !is_actor_dead(g_local_hackcap)) {
         uint64_t cap_model = *(const uint64_t *)(uintptr_t)(g_local_hackcap + 0x108);
         if (is_valid_ptr(cap_model) && !is_actor_dead(cap_model)) {
             if (read_actor_pose(cap_model, cap_pos, cap_quat)) {
@@ -1271,11 +1591,28 @@ static void hook_StageScene_control(Cpu *c) {
         }
     }
 
+    // Capture live 3D Camera View & Projection matrices via player+0x30 (IUseCamera*)
+    bool got_cam = false;
+    float view_mtx[12], proj_mtx[16];
+    if (is_valid_ptr(player) && fn_get_view_mtx && fn_get_proj_mtx) {
+        uint64_t vm = call_guest(c, fn_get_view_mtx, player + 0x30, 0, 0, 0, 0, 0);
+        uint64_t pm = call_guest(c, fn_get_proj_mtx, player + 0x30, 0, 0, 0, 0, 0);
+        if (is_valid_ptr(vm) && is_valid_ptr(pm)) {
+            memcpy(view_mtx, (const void *)(uintptr_t)vm, sizeof(view_mtx));
+            memcpy(proj_mtx, (const void *)(uintptr_t)pm, sizeof(proj_mtx));
+            got_cam = true;
+        }
+    }
+
     // Tick networking strictly on the game main loop (never inside Present/ImGui)
     NetLocalState local_net;
     memset(&local_net, 0, sizeof(local_net));
     local_net.in_stage = got && cur_stage[0] != '\0';
     strncpy(local_net.stage, cur_stage, sizeof(local_net.stage) - 1);
+    local_net.scenario_no = scenario_no;
+    strncpy(local_net.body_name, g_local_body, sizeof(local_net.body_name) - 1);
+    strncpy(local_net.cap_name, g_local_cap, sizeof(local_net.cap_name) - 1);
+    strncpy(local_net.capture, capture_name, sizeof(local_net.capture) - 1);
     strncpy(local_net.anim, anim[0] ? anim : "Wait", sizeof(local_net.anim) - 1);
     memcpy(local_net.pos, pos, sizeof(pos));
     memcpy(local_net.quat, quat, sizeof(quat));
@@ -1300,6 +1637,7 @@ static void hook_StageScene_control(Cpu *c) {
     tick_placed_actors_sync(cur_stage, pos);
     sync_puppets_from_net(cur_stage);
     update_puppets(c, pos, quat, anim);
+    tick_player_bounce(c, player, pos, is_valid_ptr(hack_actor));
 
     int sw_count = 0;
     if (is_valid_ptr(g_switch_director)) {
@@ -1307,11 +1645,17 @@ static void hook_StageScene_control(Cpu *c) {
         if (m > 0 && m <= 2048) sw_count = m;
     }
 
+    bool map_open_now = fn_map_open ? fn_map_open() : ((net_now_sec() - g_last_map_update_sec) < 0.25);
+
     uint64_t ticks_now = 0;
     EnterCriticalSection(&g_state_cs);
     g_snap.in_stage = true;
     g_snap.ticks++;
     ticks_now = g_snap.ticks;
+    g_snap.scenario_no = scenario_no;
+    g_snap.map_open = map_open_now;
+    strncpy(g_snap.capture_name, capture_name, sizeof(g_snap.capture_name) - 1);
+    g_snap.capture_name[sizeof(g_snap.capture_name) - 1] = '\0';
     if (cur_stage[0]) {
         strncpy(g_snap.stage_name, cur_stage, sizeof(g_snap.stage_name) - 1);
         g_snap.stage_name[sizeof(g_snap.stage_name) - 1] = '\0';
@@ -1324,6 +1668,11 @@ static void hook_StageScene_control(Cpu *c) {
         memcpy(g_snap.pos, pos, sizeof(pos));
         memcpy(g_snap.quat, quat, sizeof(quat));
     }
+    if (got_cam) {
+        g_snap.has_camera = true;
+        memcpy(g_snap.view_mtx, view_mtx, sizeof(view_mtx));
+        memcpy(g_snap.proj_mtx, proj_mtx, sizeof(proj_mtx));
+    }
     g_snap.tracked_enemies = g_enemy_count;
     g_snap.tracked_bosses = g_boss_count;
     if (sw_count > 0) g_snap.tracked_switches = sw_count;
@@ -1334,12 +1683,12 @@ static void hook_StageScene_control(Cpu *c) {
     if (ticks_now == 1 || ticks_now == 30 || ticks_now == 90 || (ticks_now % 180) == 0) {
         NetSnapshot ns;
         net_get_snapshot(&ns);
-        coop_log("[game] tick=%llu stage='%s' pos=(%.1f, %.1f, %.1f) anim='%s' puppets=%d/%d enemies=%d bosses=%d sw=%d peers=%d tx=%u rx=%u",
+        coop_log("[game] tick=%llu stage='%s' sc=%d pos=(%.1f, %.1f, %.1f) cam=%d map=%d puppets=%d/%d enemies=%d bosses=%d peers=%d tx=%u rx=%u",
                  (unsigned long long)ticks_now,
-                 cur_stage,
+                 cur_stage, scenario_no,
                  pos[0], pos[1], pos[2],
-                 anim,
-                 pactive, pready, g_enemy_count, g_boss_count, sw_count,
+                 got_cam ? 1 : 0, map_open_now ? 1 : 0,
+                 pactive, pready, g_enemy_count, g_boss_count,
                  ns.remote_count, ns.tx_packets, ns.rx_packets);
     }
 }
@@ -1354,6 +1703,7 @@ static void hook_StageScene_kill(Cpu *c) {
     g_enemy_count = 0;
     g_switch_director = 0;
     g_local_hackcap = 0;
+    g_has_prev_pos = false;
     g_str_buf = 0;
 
     EnterCriticalSection(&g_state_cs);
@@ -1366,6 +1716,10 @@ static void hook_StageScene_kill(Cpu *c) {
     g_snap.tracked_enemies = 0;
     g_snap.tracked_bosses = 0;
     g_snap.tracked_switches = 0;
+    g_snap.has_camera = false;
+    g_snap.has_map_proj = false;
+    g_snap.map_open = false;
+    g_snap.capture_name[0] = '\0';
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
         g_puppets[i].actor = 0;
         g_puppets[i].is_alive = false;
@@ -1379,10 +1733,18 @@ static void hook_StageScene_kill(Cpu *c) {
 
 bool game_v141_init(const GameLibTables *tables) {
     ensure_state_cs();
+    CoopConfig cfg;
+    coop_config_load(&cfg);
+    g_opt_auto_follow = cfg.auto_follow_host;
+    g_opt_player_bounce = cfg.player_bounce;
+
     EnterCriticalSection(&g_state_cs);
     memset(&g_snap, 0, sizeof(g_snap));
     memset(g_puppets, 0, sizeof(g_puppets));
     g_snap.quat[3] = 1.0f;
+    g_snap.scenario_no = -1;
+    strncpy(g_snap.body_name, "Mario", sizeof(g_snap.body_name) - 1);
+    strncpy(g_snap.cap_name, "Mario", sizeof(g_snap.cap_name) - 1);
     LeaveCriticalSection(&g_state_cs);
 
     const char *tp = getenv("ODYSSEY_COOP_TEST_PUPPET");
@@ -1394,6 +1756,7 @@ bool game_v141_init(const GameLibTables *tables) {
     if (exe) {
         fn_stage_name = (pfn_odyssey_stage_name)GetProcAddress(exe, "odyssey_stage_name");
         fn_player_pos = (pfn_odyssey_player_position)GetProcAddress(exe, "odyssey_player_position");
+        fn_map_open   = (pfn_odyssey_map_open)GetProcAddress(exe, "odyssey_map_open");
     }
 
     GuestFn f_stage_init  = hook_find_guest_fn(tables, "main", SMO141_STAGE_SCENE_INIT);
@@ -1410,6 +1773,7 @@ bool game_v141_init(const GameLibTables *tables) {
     GuestFn f_create_act  = hook_find_guest_fn(tables, "main", SMO141_CREATE_PLACEMENT_ACTOR);
     GuestFn f_add_coin    = hook_find_guest_fn(tables, "main", SMO141_ADD_COIN);
     GuestFn f_add_cc      = hook_find_guest_fn(tables, "main", SMO141_ADD_COIN_COLLECT);
+    GuestFn f_map_update  = hook_find_guest_fn(tables, "main", SMO141_MAP_UPDATE_ICON_POS);
 
     fn_operator_new           = hook_find_guest_fn(tables, "main", SMO141_OPERATOR_NEW);
     fn_live_actor_ctor        = hook_find_guest_fn(tables, "main", SMO141_LIVE_ACTOR_CTOR);
@@ -1425,8 +1789,15 @@ bool game_v141_init(const GameLibTables *tables) {
     fn_al_is_first_step       = hook_find_guest_fn(tables, "main", SMO141_AL_IS_FIRST_STEP);
     fn_byaml_try_get_str      = hook_find_guest_fn(tables, "main", SMO141_BYAML_TRY_GET_STR);
     fn_get_game_data_holder   = hook_find_guest_fn(tables, "main", SMO141_GET_GAME_DATA_HOLDER);
+    fn_get_scenario_no        = hook_find_guest_fn(tables, "main", SMO141_GET_SCENARIO_NO);
+    fn_is_got_shine           = hook_find_guest_fn(tables, "main", SMO141_IS_GOT_SHINE);
     fn_change_stage_info_ctor = hook_find_guest_fn(tables, "main", SMO141_CHANGE_STAGE_INFO_CTOR);
     fn_try_change_next_stage  = hook_find_guest_fn(tables, "main", SMO141_TRY_CHANGE_NEXT_STAGE);
+    fn_get_view_mtx           = hook_find_guest_fn(tables, "main", SMO141_AL_GET_VIEW_MTX);
+    fn_get_proj_mtx           = hook_find_guest_fn(tables, "main", SMO141_AL_GET_PROJ_MTX);
+    fn_al_set_velocity        = hook_find_guest_fn(tables, "main", SMO141_AL_SET_VELOCITY);
+    fn_player_get_body_name   = hook_find_guest_fn(tables, "main", SMO141_PLAYER_GET_BODY_NAME);
+    fn_player_get_cap_name    = hook_find_guest_fn(tables, "main", SMO141_PLAYER_GET_CAP_NAME);
 
     if (!f_stage_init || !f_stage_ctrl || !f_stage_kill || !f_player_init) {
         coop_log("[game] missing core guest fns");
@@ -1449,6 +1820,7 @@ bool game_v141_init(const GameLibTables *tables) {
     if (f_create_act) hook_install((void *)f_create_act, (void *)hook_CreatePlacementActor, (void **)&orig_CreatePlacementActor, "al::createPlacementActorFromFactory");
     if (f_add_coin)   hook_install((void *)f_add_coin,   (void *)hook_AddCoin,              (void **)&orig_AddCoin,              "GameDataFunction::addCoin");
     if (f_add_cc)     hook_install((void *)f_add_cc,     (void *)hook_AddCoinCollect,       (void **)&orig_AddCoinCollect,       "GameDataFunction::addCoinCollect");
+    if (f_map_update) hook_install((void *)f_map_update, (void *)hook_MapUpdateIconPos,     (void **)&orig_MapUpdateIconPos,     "MapLayout::updateIconPos");
     return ok;
 }
 
@@ -1468,6 +1840,11 @@ void game_v141_set_puppet(int slot, const PuppetTarget *target) {
     LeaveCriticalSection(&g_state_cs);
 }
 
+void game_v141_set_options(bool auto_follow_host, bool player_bounce) {
+    g_opt_auto_follow = auto_follow_host;
+    g_opt_player_bounce = player_bounce;
+}
+
 void game_v141_request_teleport(const float pos[3]) {
     if (!pos) return;
     ensure_state_cs();
@@ -1479,12 +1856,15 @@ void game_v141_request_teleport(const float pos[3]) {
     LeaveCriticalSection(&g_state_cs);
 }
 
-void game_v141_request_stage_warp(const char *stage_name) {
+void game_v141_request_stage_warp(const char *stage_name, int32_t scenario_no, uint8_t follow_peer_id) {
     if (!stage_name || !stage_name[0]) return;
     ensure_state_cs();
     EnterCriticalSection(&g_state_cs);
     strncpy(g_warp_stage, stage_name, sizeof(g_warp_stage) - 1);
     g_warp_stage[sizeof(g_warp_stage) - 1] = '\0';
+    g_warp_scenario = scenario_no;
     g_warp_pending = true;
+    g_post_warp_peer_id = follow_peer_id;
+    g_post_warp_ticks = 0;
     LeaveCriticalSection(&g_state_cs);
 }
