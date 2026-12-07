@@ -34,6 +34,8 @@ static GuestFn orig_MapUpdateIconPos = NULL;
 
 // Guest helpers invoked on the game main thread via saved Cpu state
 static GuestFn fn_operator_new = NULL;
+static GuestFn fn_heap_get_cur = NULL;
+static GuestFn fn_heap_set_cur = NULL;
 static GuestFn fn_live_actor_ctor = NULL;
 static GuestFn fn_init_mario_model = NULL;
 static GuestFn fn_init_actor_archive = NULL;
@@ -41,8 +43,15 @@ static GuestFn fn_make_actor_alive = NULL;
 static GuestFn fn_make_actor_dead = NULL;
 static GuestFn fn_live_actor_movement = NULL;
 static GuestFn fn_live_actor_calc_anim = NULL;
+static GuestFn fn_start_action = NULL;
+static GuestFn fn_try_start_action_ret = NULL;
 static GuestFn fn_try_start_action = NULL;
+static GuestFn fn_start_mcl_anim = NULL;
+static GuestFn fn_is_mcl_anim = NULL;
 static GuestFn fn_get_skl_anim_name = NULL;
+static GuestFn fn_hide_model = NULL;
+static GuestFn fn_show_model = NULL;
+static GuestFn fn_try_get_sub_actor = NULL;
 static GuestFn fn_al_set_nerve = NULL;
 static GuestFn fn_al_is_first_step = NULL;
 static GuestFn fn_byaml_try_get_str = NULL;
@@ -72,6 +81,8 @@ static void ensure_state_cs(void) {
 
 typedef struct {
     uint64_t actor;
+    uint64_t luigi_actor;
+    bool using_luigi;
     bool is_alive;
     char last_anim[32];
     char cur_body[24];
@@ -92,6 +103,9 @@ static PuppetSlot g_puppets[COOP_MAX_PUPPETS];
 //   [320..383] remote puppet cap_name string
 //   [384..399] float vel[3] for al::setVelocity
 static uint64_t g_str_buf = 0;
+static uint64_t g_warp_info_buf = 0;
+static uint64_t g_saved_init_info = 0;
+static uint64_t g_scene_heap = 0;
 
 static bool g_test_puppet_env = false;
 static float g_spawn_offset_x = 0.0f;
@@ -196,10 +210,37 @@ static uint64_t call_guest(Cpu *c, GuestFn fn,
     return call_guest7(c, fn, x0, x1, x2, x3, x4, x5, 0);
 }
 
+static uint64_t get_heap_mgr(void) {
+    uint64_t got_addr = *(const uint64_t *)(uintptr_t)SMO141_HEAP_MGR_GOT;
+    if (!is_valid_ptr(got_addr)) return 0;
+    uint64_t mgr = *(const uint64_t *)(uintptr_t)got_addr;
+    return is_valid_ptr(mgr) ? mgr : 0;
+}
+
+static uint64_t push_scene_heap(Cpu *c, bool *out_switched) {
+    if (out_switched) *out_switched = false;
+    if (!c || !is_valid_ptr(g_scene_heap) || !fn_heap_set_cur) return 0;
+    uint64_t mgr = get_heap_mgr();
+    if (!mgr) return 0;
+    uint64_t prev = call_guest(c, fn_heap_set_cur, mgr, g_scene_heap, 0, 0, 0, 0);
+    if (out_switched) *out_switched = true;
+    return prev;
+}
+
+static void pop_scene_heap(Cpu *c, uint64_t prev_heap, bool switched) {
+    if (!switched || !c || !fn_heap_set_cur) return;
+    uint64_t mgr = get_heap_mgr();
+    if (!mgr) return;
+    call_guest(c, fn_heap_set_cur, mgr, prev_heap, 0, 0, 0, 0);
+}
+
 static bool ensure_str_buf(Cpu *c) {
     if (is_valid_ptr(g_str_buf)) return true;
     if (!fn_operator_new) return false;
+    bool sw = false;
+    uint64_t prev_h = push_scene_heap(c, &sw);
     g_str_buf = call_guest(c, fn_operator_new, 512, 0, 0, 0, 0, 0);
+    pop_scene_heap(c, prev_h, sw);
     if (!is_valid_ptr(g_str_buf)) {
         g_str_buf = 0;
         return false;
@@ -358,12 +399,128 @@ static void read_player_anim(Cpu *c, uint64_t player, char out_anim[32]) {
     safe_copy_guest_cstr(name_ptr, out_anim, 32);
 }
 
+static void hide_actor_model_safe(Cpu *c, uint64_t actor) {
+    if (!is_valid_ptr(actor) || !fn_hide_model) return;
+    uint64_t mk = *(const uint64_t *)(uintptr_t)(actor + 0x88);
+    if (!is_valid_ptr(mk)) return;
+    uint64_t mc = *(const uint64_t *)(uintptr_t)(mk + 0x10);
+    if (!is_valid_ptr(mc)) return;
+    call_guest(c, fn_hide_model, actor, 0, 0, 0, 0, 0);
+}
+
+static void show_actor_model_safe(Cpu *c, uint64_t actor) {
+    if (!is_valid_ptr(actor) || !fn_show_model) return;
+    uint64_t mk = *(const uint64_t *)(uintptr_t)(actor + 0x88);
+    if (!is_valid_ptr(mk)) return;
+    uint64_t mc = *(const uint64_t *)(uintptr_t)(mk + 0x10);
+    if (!is_valid_ptr(mc)) return;
+    call_guest(c, fn_show_model, actor, 0, 0, 0, 0, 0);
+}
+
+static void kill_all_sub_actors_rec(Cpu *c, uint64_t actor, int depth) {
+    if (!is_valid_ptr(actor) || depth > 3) return;
+    uint64_t keeper = *(const uint64_t *)(uintptr_t)(actor + 0xe8);
+    if (!is_valid_ptr(keeper)) return;
+    int32_t count = *(const int32_t *)(uintptr_t)(keeper + 0x0c);
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(keeper + 0x10);
+    if (count <= 0 || count > 32 || !is_valid_ptr(arr)) return;
+    for (int k = 0; k < count; k++) {
+        uint64_t info = *(const uint64_t *)(uintptr_t)(arr + (uint64_t)k * 8ULL);
+        if (!is_valid_ptr(info)) continue;
+        uint64_t sub = *(const uint64_t *)(uintptr_t)(info);
+        if (is_valid_ptr(sub)) {
+            kill_all_sub_actors_rec(c, sub, depth + 1);
+            if (fn_make_actor_dead) {
+                call_guest(c, fn_make_actor_dead, sub, 0, 0, 0, 0, 0);
+            }
+            hide_actor_model_safe(c, sub);
+        }
+    }
+}
+
+static void kill_all_sub_actors(Cpu *c, uint64_t actor) {
+    kill_all_sub_actors_rec(c, actor, 0);
+}
+
+static void start_mario_sub_actions(Cpu *c, uint64_t actor, const char *anim) {
+    if (!is_valid_ptr(actor) || !is_valid_ptr(g_str_buf)) return;
+    char *dst = (char *)(uintptr_t)g_str_buf;
+    strncpy(dst, (anim && anim[0]) ? anim : "Wait", 31);
+    dst[31] = '\0';
+
+    if (fn_try_start_action) {
+        call_guest(c, fn_try_start_action, actor, g_str_buf, 0, 0, 0, 0);
+    }
+
+    if (!fn_try_get_sub_actor) return;
+    static const uint64_t kSubNames[5] = {
+        SMO141_STR_SUB_FACE,
+        SMO141_STR_SUB_EYE,
+        SMO141_STR_SUB_HEAD,
+        SMO141_STR_SUB_HANDL,
+        SMO141_STR_SUB_HANDR,
+    };
+    for (int k = 0; k < 5; k++) {
+        uint64_t sub = call_guest(c, fn_try_get_sub_actor, actor, kSubNames[k], 0, 0, 0, 0);
+        if (!is_valid_ptr(sub)) continue;
+        bool started = false;
+        if (fn_try_start_action_ret) {
+            started = (call_guest(c, fn_try_start_action_ret, sub, g_str_buf, 0, 0, 0, 0) & 1ULL) != 0;
+        } else if (fn_try_start_action) {
+            call_guest(c, fn_try_start_action, sub, g_str_buf, 0, 0, 0, 0);
+            started = true;
+        }
+        if (!started && fn_start_action) {
+            // Exact PlayerAnimator fallback: sub-actors without an anim (e.g. Eye/Face on "Run") reset to "Wait"
+            call_guest(c, fn_start_action, sub, SMO141_STR_WAIT, 0, 0, 0, 0);
+        }
+        if (kSubNames[k] == SMO141_STR_SUB_EYE && fn_is_mcl_anim && fn_start_mcl_anim) {
+            uint64_t mk = *(const uint64_t *)(uintptr_t)(sub + 0x88);
+            if (is_valid_ptr(mk) && is_valid_ptr(*(const uint64_t *)(uintptr_t)(mk + 0x30))) {
+                if ((call_guest(c, fn_is_mcl_anim, sub, SMO141_STR_EYE_MOVE, 0, 0, 0, 0) & 1ULL) != 0) {
+                    call_guest(c, fn_start_mcl_anim, sub, SMO141_STR_EYE_RESET, 0, 0, 0, 0);
+                }
+            }
+        }
+    }
+}
+
+static bool is_safe_costume_name(const char *s);
+
+static uint64_t create_mario_puppet_actor(Cpu *c, uint64_t info, const char *body_name, const char *cap_name) {
+    if (!fn_operator_new || !fn_live_actor_ctor || !fn_init_mario_model || !is_valid_ptr(info) || !ensure_str_buf(c)) {
+        return 0;
+    }
+    const char *bn = is_safe_costume_name(body_name) ? body_name : "Mario";
+    const char *cn = is_safe_costume_name(cap_name) ? cap_name : "Mario";
+    char *b_dst = (char *)(uintptr_t)(g_str_buf + 256);
+    char *c_dst = (char *)(uintptr_t)(g_str_buf + 320);
+    strncpy(b_dst, bn, 63); b_dst[63] = '\0';
+    strncpy(c_dst, cn, 63); c_dst[63] = '\0';
+
+    uint64_t actor = call_guest(c, fn_operator_new, 0x108, 0, 0, 0, 0, 0);
+    if (!is_valid_ptr(actor)) return 0;
+    call_guest(c, fn_live_actor_ctor, actor, SMO141_STR_MARIO, 0, 0, 0, 0);
+    call_guest(c, fn_init_mario_model, actor, info,
+               g_str_buf + 256, g_str_buf + 320, 0, 0);
+    start_mario_sub_actions(c, actor, "Wait");
+    if (fn_make_actor_dead) {
+        call_guest(c, fn_make_actor_dead, actor, 0, 0, 0, 0, 0);
+    }
+    kill_all_sub_actors(c, actor);
+    return actor;
+}
+
 static void spawn_puppet_pool(Cpu *c, uint64_t info) {
     if (!fn_operator_new || !fn_live_actor_ctor || !fn_init_mario_model || !is_valid_ptr(info)) {
         return;
     }
 
     ensure_str_buf(c);
+    if (!is_valid_ptr(g_warp_info_buf)) {
+        uint64_t wb = call_guest(c, fn_operator_new, 0x278, 0, 0, 0, 0, 0);
+        if (is_valid_ptr(wb)) g_warp_info_buf = wb;
+    }
 
     bool can_spawn_caps = false;
     if (fn_init_actor_archive && is_valid_ptr(g_str_buf)) {
@@ -376,14 +533,29 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
         }
     }
 
+    // Check currently connected peers so any friend already in-session gets their exact SMO costume on load
+    NetSnapshot ns;
+    net_get_snapshot(&ns);
+
     int ready = 0;
     int cap_ready = 0;
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
-        uint64_t actor = call_guest(c, fn_operator_new, 0x108, 0, 0, 0, 0, 0);
+        const char *want_body = "Mario";
+        const char *want_cap  = "Mario";
+        if (i < ns.remote_count && ns.peers[i].connected) {
+            if (is_safe_costume_name(ns.peers[i].body_name)) want_body = ns.peers[i].body_name;
+            if (is_safe_costume_name(ns.peers[i].cap_name))  want_cap  = ns.peers[i].cap_name;
+        }
+
+        uint64_t actor = create_mario_puppet_actor(c, info, want_body, want_cap);
         if (!is_valid_ptr(actor)) break;
-        call_guest(c, fn_live_actor_ctor, actor, SMO141_STR_MARIO, 0, 0, 0, 0);
-        call_guest(c, fn_init_mario_model, actor, info,
-                   SMO141_STR_MARIO, SMO141_STR_MARIO, 0, 0);
+
+        // Pre-spawn a standby Luigi actor for slot 0 while SceneResourceHeap is open so Luigi joins
+        // mid-stage (e.g. BotLuigi or Player 2) swap instantly with zero mid-stage heap allocation.
+        uint64_t luigi = 0;
+        if (i == 0 && (strcmp(want_body, "MarioColorLuigi") != 0 || strcmp(want_cap, "MarioColorLuigi") != 0)) {
+            luigi = create_mario_puppet_actor(c, info, "MarioColorLuigi", "MarioColorLuigi");
+        }
 
         uint64_t cap = 0;
         if (can_spawn_caps) {
@@ -394,6 +566,7 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
                 if (fn_make_actor_dead) {
                     call_guest(c, fn_make_actor_dead, cap, 0, 0, 0, 0, 0);
                 }
+                kill_all_sub_actors(c, cap);
                 cap_ready++;
             } else {
                 cap = 0;
@@ -402,10 +575,14 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
 
         EnterCriticalSection(&g_state_cs);
         g_puppets[i].actor = actor;
+        g_puppets[i].luigi_actor = luigi;
+        g_puppets[i].using_luigi = false;
         g_puppets[i].is_alive = false;
         g_puppets[i].last_anim[0] = '\0';
-        strncpy(g_puppets[i].cur_body, "Mario", sizeof(g_puppets[i].cur_body) - 1);
-        strncpy(g_puppets[i].cur_cap, "Mario", sizeof(g_puppets[i].cur_cap) - 1);
+        strncpy(g_puppets[i].cur_body, want_body, sizeof(g_puppets[i].cur_body) - 1);
+        g_puppets[i].cur_body[sizeof(g_puppets[i].cur_body) - 1] = '\0';
+        strncpy(g_puppets[i].cur_cap, want_cap, sizeof(g_puppets[i].cur_cap) - 1);
+        g_puppets[i].cur_cap[sizeof(g_puppets[i].cur_cap) - 1] = '\0';
         g_puppets[i].cap_actor = cap;
         g_puppets[i].cap_alive = false;
         LeaveCriticalSection(&g_state_cs);
@@ -417,8 +594,10 @@ static void spawn_puppet_pool(Cpu *c, uint64_t info) {
     g_snap.cap_puppets_ready = cap_ready;
     LeaveCriticalSection(&g_state_cs);
 
-    coop_log("[puppet] spawned %d Mario puppets + %d Cappy puppets (slot0=%#llx cap0=%#llx)",
-             ready, cap_ready,
+    coop_log("[puppet] spawned %d Mario puppets (+luigi0=%#llx) + %d Cappy puppets (slot0=%#llx cap0=%#llx)",
+             ready,
+             (unsigned long long)g_puppets[0].luigi_actor,
+             cap_ready,
              (unsigned long long)g_puppets[0].actor,
              (unsigned long long)g_puppets[0].cap_actor);
 }
@@ -749,41 +928,53 @@ static void sync_puppets_from_net(const char *local_stage) {
     }
 }
 
-static void sync_puppet_sub_actors(uint64_t actor, const float pos[3], const float quat[4]) {
-    if (!is_valid_ptr(actor)) return;
-    uint64_t keeper = *(const uint64_t *)(uintptr_t)(actor + 0xe8);
-    if (!is_valid_ptr(keeper)) return;
-    int32_t count = *(const int32_t *)(uintptr_t)(keeper + 0x0c);
-    uint64_t arr = *(const uint64_t *)(uintptr_t)(keeper + 0x10);
-    if (count <= 0 || count > 32 || !is_valid_ptr(arr)) return;
-    for (int k = 0; k < count; k++) {
-        uint64_t info = *(const uint64_t *)(uintptr_t)(arr + (uint64_t)k * 8ULL);
-        if (!is_valid_ptr(info)) continue;
-        uint64_t sub = *(const uint64_t *)(uintptr_t)(info);
-        if (!is_valid_ptr(sub)) continue;
-        write_actor_pose(sub, pos, quat);
+static void revive_mario_parts(Cpu *c, uint64_t actor) {
+    if (!is_valid_ptr(actor) || !fn_make_actor_alive || !fn_try_get_sub_actor) return;
+    static const uint64_t kSubNames[5] = {
+        SMO141_STR_SUB_FACE,
+        SMO141_STR_SUB_EYE,
+        SMO141_STR_SUB_HEAD,
+        SMO141_STR_SUB_HANDL,
+        SMO141_STR_SUB_HANDR,
+    };
+    for (int k = 0; k < 5; k++) {
+        uint64_t sub = call_guest(c, fn_try_get_sub_actor, actor, kSubNames[k], 0, 0, 0, 0);
+        if (is_valid_ptr(sub)) {
+            if (is_actor_dead(sub)) {
+                call_guest(c, fn_make_actor_alive, sub, 0, 0, 0, 0, 0);
+            }
+            show_actor_model_safe(c, sub);
+            // Keep nested sub-actors on Head (CapManHeroEyes) hidden so Cappy eyes never detach or float
+            if (kSubNames[k] == SMO141_STR_SUB_HEAD) {
+                kill_all_sub_actors_rec(c, sub, 1);
+            }
+        }
     }
 }
 
 static void update_puppets(Cpu *c, const float local_pos[3], const float local_quat[4], const char *local_anim) {
     int active_count = 0;
-    uint64_t init_info = g_snap.actor_init_info;
 
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
         PuppetTarget tgt;
         uint64_t actor = 0;
+        uint64_t luigi_actor = 0;
+        bool using_luigi = false;
         uint64_t cap_actor = 0;
         bool was_alive = false;
         bool cap_was_alive = false;
-        char cur_body[24], cur_cap[24];
+        char cur_body[24], cur_cap[24], last_anim[32];
 
         EnterCriticalSection(&g_state_cs);
         actor = g_puppets[i].actor;
+        luigi_actor = g_puppets[i].luigi_actor;
+        using_luigi = g_puppets[i].using_luigi;
         was_alive = g_puppets[i].is_alive;
         cap_actor = g_puppets[i].cap_actor;
         cap_was_alive = g_puppets[i].cap_alive;
         strncpy(cur_body, g_puppets[i].cur_body, sizeof(cur_body) - 1); cur_body[sizeof(cur_body) - 1] = '\0';
         strncpy(cur_cap, g_puppets[i].cur_cap, sizeof(cur_cap) - 1); cur_cap[sizeof(cur_cap) - 1] = '\0';
+        strncpy(last_anim, g_puppets[i].last_anim, sizeof(last_anim) - 1); last_anim[sizeof(last_anim) - 1] = '\0';
         if (i == 0 && g_test_puppet_env) {
             memset(&tgt, 0, sizeof(tgt));
             tgt.active = true;
@@ -799,73 +990,60 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
         }
         LeaveCriticalSection(&g_state_cs);
 
-        // Live costume swap when remote peer wears a different Mario outfit
-        if (tgt.active && !tgt.capture_name[0] &&
-            is_safe_costume_name(tgt.body_name) && is_safe_costume_name(tgt.cap_name) &&
-            (strcmp(tgt.body_name, cur_body) != 0 || strcmp(tgt.cap_name, cur_cap) != 0) &&
-            is_valid_ptr(init_info) && fn_operator_new && fn_live_actor_ctor && fn_init_mario_model &&
-            ensure_str_buf(c)) {
-            char *b_dst = (char *)(uintptr_t)(g_str_buf + 256);
-            char *c_dst = (char *)(uintptr_t)(g_str_buf + 320);
-            strncpy(b_dst, tgt.body_name, 63); b_dst[63] = '\0';
-            strncpy(c_dst, tgt.cap_name, 63);  c_dst[63] = '\0';
-
-            uint64_t new_actor = call_guest(c, fn_operator_new, 0x108, 0, 0, 0, 0, 0);
-            if (is_valid_ptr(new_actor)) {
-                call_guest(c, fn_live_actor_ctor, new_actor, SMO141_STR_MARIO, 0, 0, 0, 0);
-                call_guest(c, fn_init_mario_model, new_actor, init_info,
-                           g_str_buf + 256, g_str_buf + 320, 0, 0);
-                if (was_alive && is_valid_ptr(actor) && fn_make_actor_dead) {
-                    call_guest(c, fn_make_actor_dead, actor, 0, 0, 0, 0, 0);
-                }
-                actor = new_actor;
-                was_alive = false;
-                EnterCriticalSection(&g_state_cs);
-                g_puppets[i].actor = new_actor;
-                g_puppets[i].is_alive = false;
-                strncpy(g_puppets[i].cur_body, tgt.body_name, sizeof(g_puppets[i].cur_body) - 1);
-                strncpy(g_puppets[i].cur_cap, tgt.cap_name, sizeof(g_puppets[i].cur_cap) - 1);
-                LeaveCriticalSection(&g_state_cs);
-                coop_log("[puppet] slot %d costume updated -> body='%s' cap='%s'",
-                         i, tgt.body_name, tgt.cap_name);
+        // Switch seamlessly to pre-spawned standby Luigi actor when peer wears Luigi mid-stage
+        // (zero mid-stage SceneResourceHeap allocation, zero crash!)
+        bool want_luigi = is_valid_ptr(luigi_actor) &&
+                          (strcmp(tgt.body_name, "MarioColorLuigi") == 0 ||
+                           strcmp(tgt.cap_name, "MarioColorLuigi") == 0);
+        uint64_t active_actor = using_luigi ? luigi_actor : actor;
+        if (want_luigi != using_luigi) {
+            if (was_alive && is_valid_ptr(active_actor) && fn_make_actor_dead) {
+                call_guest(c, fn_make_actor_dead, active_actor, 0, 0, 0, 0, 0);
+                kill_all_sub_actors(c, active_actor);
             }
+            using_luigi = want_luigi;
+            active_actor = using_luigi ? luigi_actor : actor;
+            was_alive = false;
+            last_anim[0] = '\0';
+            EnterCriticalSection(&g_state_cs);
+            g_puppets[i].using_luigi = using_luigi;
+            g_puppets[i].is_alive = false;
+            g_puppets[i].last_anim[0] = '\0';
+            LeaveCriticalSection(&g_state_cs);
+            coop_log("[puppet] slot %d switched actor -> %s (body='%s' cap='%s')",
+                     i, using_luigi ? "MarioColorLuigi" : cur_body, tgt.body_name, tgt.cap_name);
         }
+        actor = active_actor;
 
-        // Hide Mario body while remote peer is actively capturing an enemy/object (their name tag + map pin follow the capture!)
         bool show_mario = tgt.active && (tgt.capture_name[0] == '\0');
         if (is_valid_ptr(actor)) {
             if (show_mario) {
                 active_count++;
+                const char *anim = tgt.anim_name[0] ? tgt.anim_name : "Wait";
                 if (!was_alive && fn_make_actor_alive) {
                     write_actor_pose(actor, tgt.pos, tgt.quat);
                     call_guest(c, fn_make_actor_alive, actor, 0, 0, 0, 0, 0);
+                    revive_mario_parts(c, actor);
+                    start_mario_sub_actions(c, actor, anim);
                     EnterCriticalSection(&g_state_cs);
                     g_puppets[i].is_alive = true;
-                    g_puppets[i].last_anim[0] = '\0';
+                    strncpy(g_puppets[i].last_anim, anim, sizeof(g_puppets[i].last_anim) - 1);
                     LeaveCriticalSection(&g_state_cs);
-                    coop_log("[puppet] slot %d alive @ (%.1f, %.1f, %.1f) anim='%s'",
-                             i, tgt.pos[0], tgt.pos[1], tgt.pos[2], tgt.anim_name);
+                    coop_log("[puppet] slot %d alive @ (%.1f, %.1f, %.1f) anim='%s' costume='%s'",
+                             i, tgt.pos[0], tgt.pos[1], tgt.pos[2], anim,
+                             using_luigi ? "MarioColorLuigi" : cur_body);
                 } else {
                     write_actor_pose(actor, tgt.pos, tgt.quat);
+                    if (strcmp(last_anim, anim) != 0) {
+                        start_mario_sub_actions(c, actor, anim);
+                        EnterCriticalSection(&g_state_cs);
+                        strncpy(g_puppets[i].last_anim, anim, sizeof(g_puppets[i].last_anim) - 1);
+                        LeaveCriticalSection(&g_state_cs);
+                    }
                 }
-
-                const char *anim = tgt.anim_name[0] ? tgt.anim_name : "Wait";
-                if (fn_try_start_action && is_valid_ptr(g_str_buf)) {
-                    char *dst = (char *)(uintptr_t)g_str_buf;
-                    strncpy(dst, anim, 31);
-                    dst[31] = '\0';
-                    call_guest(c, fn_try_start_action, actor, g_str_buf, 0, 0, 0, 0);
-                }
-
-                if (fn_live_actor_movement) {
-                    call_guest(c, fn_live_actor_movement, actor, 0, 0, 0, 0, 0);
-                }
-                if (fn_live_actor_calc_anim) {
-                    call_guest(c, fn_live_actor_calc_anim, actor, 0, 0, 0, 0, 0);
-                }
-                sync_puppet_sub_actors(actor, tgt.pos, tgt.quat);
             } else if (was_alive && fn_make_actor_dead) {
                 call_guest(c, fn_make_actor_dead, actor, 0, 0, 0, 0, 0);
+                kill_all_sub_actors(c, actor);
                 EnterCriticalSection(&g_state_cs);
                 g_puppets[i].is_alive = false;
                 g_puppets[i].last_anim[0] = '\0';
@@ -874,27 +1052,23 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
             }
         }
 
-        // Thrown Cappy 3D puppet for this remote player
+        // Thrown Cappy 3D puppet (keep lock-on CapEyes sub-actor dead so eyes never float!)
         if (is_valid_ptr(cap_actor)) {
             bool want_cap = tgt.active && tgt.cap_active;
             if (want_cap) {
                 if (!cap_was_alive && fn_make_actor_alive) {
                     write_actor_pose(cap_actor, tgt.cap_pos, tgt.cap_quat);
                     call_guest(c, fn_make_actor_alive, cap_actor, 0, 0, 0, 0, 0);
+                    kill_all_sub_actors(c, cap_actor);
                     EnterCriticalSection(&g_state_cs);
                     g_puppets[i].cap_alive = true;
                     LeaveCriticalSection(&g_state_cs);
                 } else {
                     write_actor_pose(cap_actor, tgt.cap_pos, tgt.cap_quat);
                 }
-                if (fn_live_actor_movement) {
-                    call_guest(c, fn_live_actor_movement, cap_actor, 0, 0, 0, 0, 0);
-                }
-                if (fn_live_actor_calc_anim) {
-                    call_guest(c, fn_live_actor_calc_anim, cap_actor, 0, 0, 0, 0, 0);
-                }
             } else if (cap_was_alive && fn_make_actor_dead) {
                 call_guest(c, fn_make_actor_dead, cap_actor, 0, 0, 0, 0, 0);
+                kill_all_sub_actors(c, cap_actor);
                 EnterCriticalSection(&g_state_cs);
                 g_puppets[i].cap_alive = false;
                 LeaveCriticalSection(&g_state_cs);
@@ -1323,18 +1497,46 @@ static void hook_Player_init(Cpu *c) {
     strncpy(g_local_body, body, sizeof(g_local_body) - 1); g_local_body[sizeof(g_local_body) - 1] = '\0';
     strncpy(g_local_cap, cap, sizeof(g_local_cap) - 1);   g_local_cap[sizeof(g_local_cap) - 1] = '\0';
 
+    // Capture SceneHeap while active during StageScene::init so runtime costume swaps & warps
+    // can safely allocate on the scene heap during StageScene::control (when currentHeap is NULL).
+    g_scene_heap = 0;
+    if (fn_heap_get_cur) {
+        uint64_t mgr = get_heap_mgr();
+        if (mgr) {
+            uint64_t h = call_guest(c, fn_heap_get_cur, mgr, 0, 0, 0, 0, 0);
+            if (is_valid_ptr(h)) g_scene_heap = h;
+        }
+    }
+
+    // Deep-copy stack-allocated ActorInitInfo (0x108B) + PlacementInfo (0x20B) onto guest heap
+    // so runtime costume swaps in StageScene::control never dereference stale stack memory.
+    g_saved_init_info = 0;
+    if (is_valid_ptr(info) && fn_operator_new) {
+        uint64_t copy = call_guest(c, fn_operator_new, 0x140, 0, 0, 0, 0, 0);
+        if (is_valid_ptr(copy)) {
+            memcpy((void *)(uintptr_t)copy, (const void *)(uintptr_t)info, 0x108);
+            uint64_t orig_place = *(const uint64_t *)(uintptr_t)info;
+            if (is_valid_ptr(orig_place)) {
+                memcpy((void *)(uintptr_t)(copy + 0x110), (const void *)(uintptr_t)orig_place, 0x20);
+                *(uint64_t *)(uintptr_t)copy = copy + 0x110;
+            }
+            g_saved_init_info = copy;
+        }
+    }
+
     EnterCriticalSection(&g_state_cs);
     g_snap.player_actor = player;
-    g_snap.actor_init_info = info;
+    g_snap.actor_init_info = g_saved_init_info ? g_saved_init_info : info;
     strncpy(g_snap.body_name, g_local_body, sizeof(g_snap.body_name) - 1);
     strncpy(g_snap.cap_name, g_local_cap, sizeof(g_snap.cap_name) - 1);
     LeaveCriticalSection(&g_state_cs);
 
-    coop_log("[game] PlayerActorHakoniwa::initPlayer player=%#llx holder=%#llx costume=(%s, %s)",
+    coop_log("[game] PlayerActorHakoniwa::initPlayer player=%#llx holder=%#llx init=%#llx costume=(%s, %s)",
              (unsigned long long)player, (unsigned long long)g_game_data_holder,
+             (unsigned long long)g_saved_init_info,
              g_local_body, g_local_cap);
 
-    spawn_puppet_pool(c, info);
+    spawn_puppet_pool(c, g_saved_init_info ? g_saved_init_info : info);
 }
 
 static void hook_StageScene_init(Cpu *c) {
@@ -1349,6 +1551,9 @@ static void hook_StageScene_init(Cpu *c) {
     g_spawn_offset_applied = false;
     g_has_prev_pos = false;
     g_str_buf = 0;
+    g_warp_info_buf = 0;
+    g_saved_init_info = 0;
+    g_scene_heap = 0;
 
     EnterCriticalSection(&g_state_cs);
     g_snap.stage_scene = scene;
@@ -1366,6 +1571,8 @@ static void hook_StageScene_init(Cpu *c) {
     g_snap.capture_name[0] = '\0';
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
         g_puppets[i].actor = 0;
+        g_puppets[i].luigi_actor = 0;
+        g_puppets[i].using_luigi = false;
         g_puppets[i].is_alive = false;
         g_puppets[i].last_anim[0] = '\0';
         g_puppets[i].cap_actor = 0;
@@ -1507,21 +1714,19 @@ static void hook_StageScene_control(Cpu *c) {
 
     if (do_warp && warp_target[0] &&
         is_valid_ptr(g_game_data_holder) &&
-        fn_operator_new && fn_change_stage_info_ctor && fn_try_change_next_stage &&
-        ensure_str_buf(c)) {
-        uint64_t info_buf = call_guest(c, fn_operator_new, 0x278, 0, 0, 0, 0, 0);
-        if (is_valid_ptr(info_buf)) {
-            char *dst = (char *)(uintptr_t)g_str_buf;
-            strncpy(dst, warp_target, 63);
-            dst[63] = '\0';
-            int32_t sc_arg = (warp_sc >= 1 && warp_sc <= 30) ? warp_sc : -1;
-            call_guest7(c, fn_change_stage_info_ctor,
-                        info_buf, g_game_data_holder, SMO141_STR_EMPTY, g_str_buf,
-                        0, (uint64_t)(int64_t)sc_arg, 0);
-            uint64_t res = call_guest(c, fn_try_change_next_stage, g_game_data_holder, info_buf, 0, 0, 0, 0);
-            coop_log("[game] Warp to stage '%s' (sc=%d) -> tryChangeNextStage=%llu",
-                     warp_target, sc_arg, (unsigned long long)(res & 1ULL));
-        }
+        fn_change_stage_info_ctor && fn_try_change_next_stage &&
+        ensure_str_buf(c) && is_valid_ptr(g_warp_info_buf)) {
+        char *dst = (char *)(uintptr_t)g_str_buf;
+        strncpy(dst, warp_target, 63);
+        dst[63] = '\0';
+        int32_t sc_arg = (warp_sc >= 1 && warp_sc <= 30) ? warp_sc : -1;
+        memset((void *)(uintptr_t)g_warp_info_buf, 0, 0x278);
+        call_guest7(c, fn_change_stage_info_ctor,
+                    g_warp_info_buf, g_game_data_holder, SMO141_STR_EMPTY, g_str_buf,
+                    0, (uint64_t)(int64_t)sc_arg, 0);
+        uint64_t res = call_guest(c, fn_try_change_next_stage, g_game_data_holder, g_warp_info_buf, 0, 0, 0, 0);
+        coop_log("[game] Warp to stage '%s' (sc=%d) -> tryChangeNextStage=%llu",
+                 warp_target, sc_arg, (unsigned long long)(res & 1ULL));
     }
 
     // Apply any pending local teleport request on the game main thread
@@ -1705,6 +1910,9 @@ static void hook_StageScene_kill(Cpu *c) {
     g_local_hackcap = 0;
     g_has_prev_pos = false;
     g_str_buf = 0;
+    g_warp_info_buf = 0;
+    g_saved_init_info = 0;
+    g_scene_heap = 0;
 
     EnterCriticalSection(&g_state_cs);
     g_snap.in_stage = false;
@@ -1722,6 +1930,8 @@ static void hook_StageScene_kill(Cpu *c) {
     g_snap.capture_name[0] = '\0';
     for (int i = 0; i < COOP_MAX_PUPPETS; i++) {
         g_puppets[i].actor = 0;
+        g_puppets[i].luigi_actor = 0;
+        g_puppets[i].using_luigi = false;
         g_puppets[i].is_alive = false;
         g_puppets[i].last_anim[0] = '\0';
         g_puppets[i].cap_actor = 0;
@@ -1776,6 +1986,8 @@ bool game_v141_init(const GameLibTables *tables) {
     GuestFn f_map_update  = hook_find_guest_fn(tables, "main", SMO141_MAP_UPDATE_ICON_POS);
 
     fn_operator_new           = hook_find_guest_fn(tables, "main", SMO141_OPERATOR_NEW);
+    fn_heap_get_cur           = hook_find_guest_fn(tables, "main", SMO141_HEAP_MGR_GET_CUR);
+    fn_heap_set_cur           = hook_find_guest_fn(tables, "main", SMO141_HEAP_MGR_SET_CUR);
     fn_live_actor_ctor        = hook_find_guest_fn(tables, "main", SMO141_LIVE_ACTOR_CTOR);
     fn_init_mario_model       = hook_find_guest_fn(tables, "main", SMO141_INIT_MARIO_MODEL_ACTOR);
     fn_init_actor_archive     = hook_find_guest_fn(tables, "main", SMO141_INIT_ACTOR_ARCHIVE);
@@ -1783,8 +1995,15 @@ bool game_v141_init(const GameLibTables *tables) {
     fn_make_actor_dead        = hook_find_guest_fn(tables, "main", SMO141_LIVE_ACTOR_MAKE_DEAD);
     fn_live_actor_movement    = hook_find_guest_fn(tables, "main", SMO141_LIVE_ACTOR_MOVEMENT);
     fn_live_actor_calc_anim   = hook_find_guest_fn(tables, "main", SMO141_LIVE_ACTOR_CALC_ANIM);
+    fn_start_action           = hook_find_guest_fn(tables, "main", SMO141_START_ACTION);
+    fn_try_start_action_ret   = hook_find_guest_fn(tables, "main", SMO141_TRY_START_ACTION_RET);
     fn_try_start_action       = hook_find_guest_fn(tables, "main", SMO141_TRY_START_ACTION);
+    fn_start_mcl_anim         = hook_find_guest_fn(tables, "main", SMO141_START_MCL_ANIM);
+    fn_is_mcl_anim            = hook_find_guest_fn(tables, "main", SMO141_IS_MCL_ANIM);
     fn_get_skl_anim_name      = hook_find_guest_fn(tables, "main", SMO141_GET_SKL_ANIM_NAME);
+    fn_hide_model             = hook_find_guest_fn(tables, "main", SMO141_HIDE_MODEL);
+    fn_show_model             = hook_find_guest_fn(tables, "main", SMO141_SHOW_MODEL);
+    fn_try_get_sub_actor      = hook_find_guest_fn(tables, "main", SMO141_TRY_GET_SUB_ACTOR);
     fn_al_set_nerve           = hook_find_guest_fn(tables, "main", SMO141_AL_SET_NERVE);
     fn_al_is_first_step       = hook_find_guest_fn(tables, "main", SMO141_AL_IS_FIRST_STEP);
     fn_byaml_try_get_str      = hook_find_guest_fn(tables, "main", SMO141_BYAML_TRY_GET_STR);

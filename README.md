@@ -8,7 +8,7 @@ Play with up to **5 players** using 1-click **Copy & Paste Invite Codes**, **6-c
 
 ## Quick Install (Average Users — No Compiling!)
 
-1. Download **`SuperOdysseyCoop-v0.4.0-windows-x64.zip`** from [**Releases**](https://github.com/simowment/super-odyssey-recomp-coop/releases/latest).
+1. Download **`SuperOdysseyCoop-v0.4.1-windows-x64.zip`** from [**Releases**](https://github.com/simowment/super-odyssey-recomp-coop/releases/latest).
 2. Extract the zip directly into your **`Super Odyssey PC Recomp`** folder (so `winmm.dll` sits next to `SuperOdysseyRecomp.exe`, and `mods/SkipCutscenes/exefs/1.4.1.pchtxt` is inside `mods/`).
 3. Launch `SuperOdysseyRecomp.exe` and press **`F2`** anytime to open the Co-op menu!
 
