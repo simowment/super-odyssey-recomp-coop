@@ -472,10 +472,20 @@ static void kill_all_sub_actors(Cpu *c, uint64_t actor) {
     kill_all_sub_actors_rec(c, actor, 0);
 }
 
+static bool is_locomotion_anim(const char *anim) {
+    if (!anim || !anim[0]) return true;
+    return strncmp(anim, "Run", 3) == 0 ||
+           strncmp(anim, "Walk", 4) == 0 ||
+           strncmp(anim, "Dash", 4) == 0 ||
+           strncmp(anim, "Move", 4) == 0 ||
+           strcmp(anim, "Wait") == 0;
+}
+
 static void start_mario_sub_actions(Cpu *c, uint64_t actor, const char *anim) {
     if (!is_valid_ptr(actor) || !is_valid_ptr(g_str_buf)) return;
+    const char *safe_anim = (anim && anim[0]) ? anim : "Wait";
     char *dst = (char *)(uintptr_t)g_str_buf;
-    strncpy(dst, (anim && anim[0]) ? anim : "Wait", 31);
+    strncpy(dst, safe_anim, 31);
     dst[31] = '\0';
 
     if (fn_try_start_action) {
@@ -483,6 +493,7 @@ static void start_mario_sub_actions(Cpu *c, uint64_t actor, const char *anim) {
     }
 
     if (!fn_try_get_sub_actor) return;
+    bool keep_neutral_face = is_locomotion_anim(safe_anim);
     static const uint64_t kSubNames[5] = {
         SMO141_STR_SUB_FACE,
         SMO141_STR_SUB_EYE,
@@ -493,16 +504,24 @@ static void start_mario_sub_actions(Cpu *c, uint64_t actor, const char *anim) {
     for (int k = 0; k < 5; k++) {
         uint64_t sub = call_guest(c, fn_try_get_sub_actor, actor, kSubNames[k], 0, 0, 0, 0);
         if (!is_valid_ptr(sub)) continue;
-        bool started = false;
-        if (fn_try_start_action_ret) {
-            started = (call_guest(c, fn_try_start_action_ret, sub, g_str_buf, 0, 0, 0, 0) & 1ULL) != 0;
-        } else if (fn_try_start_action) {
-            call_guest(c, fn_try_start_action, sub, g_str_buf, 0, 0, 0, 0);
-            started = true;
-        }
-        if (!started && fn_start_action) {
-            // Exact PlayerAnimator fallback: sub-actors without an anim (e.g. Eye/Face on "Run") reset to "Wait"
-            call_guest(c, fn_start_action, sub, SMO141_STR_WAIT, 0, 0, 0, 0);
+        bool is_face_or_eye = (kSubNames[k] == SMO141_STR_SUB_FACE || kSubNames[k] == SMO141_STR_SUB_EYE);
+        if (is_face_or_eye && keep_neutral_face) {
+            // Match PlayerAnimator::updateAnim (0x3cdf70): keep Face/Eye neutral ("Wait") during Run/Walk/Dash
+            // so Mario/Luigi doesn't open his mouth wide while jogging!
+            if (fn_start_action) {
+                call_guest(c, fn_start_action, sub, SMO141_STR_WAIT, 0, 0, 0, 0);
+            }
+        } else {
+            bool started = false;
+            if (fn_try_start_action_ret) {
+                started = (call_guest(c, fn_try_start_action_ret, sub, g_str_buf, 0, 0, 0, 0) & 1ULL) != 0;
+            } else if (fn_try_start_action) {
+                call_guest(c, fn_try_start_action, sub, g_str_buf, 0, 0, 0, 0);
+                started = true;
+            }
+            if (!started && fn_start_action) {
+                call_guest(c, fn_start_action, sub, SMO141_STR_WAIT, 0, 0, 0, 0);
+            }
         }
         if (kSubNames[k] == SMO141_STR_SUB_EYE && fn_is_mcl_anim && fn_start_mcl_anim) {
             uint64_t mk = *(const uint64_t *)(uintptr_t)(sub + 0x88);

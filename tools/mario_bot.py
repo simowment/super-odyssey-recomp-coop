@@ -70,6 +70,7 @@ def main():
     ap.add_argument("--cap", default="MarioColorLuigi")
     ap.add_argument("--radius", type=float, default=95.0)
     ap.add_argument("--face-camera", action="store_true", help="Stand still facing +Z camera for visual inspection")
+    ap.add_argument("--test-anim", default="", help="Override animation for visual testing (e.g. Run)")
     args = ap.parse_args()
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -80,11 +81,12 @@ def main():
     peer_id = 0
     stage = ""
     host_pos = [0.0, 0.0, 0.0]
+    prev_host_y = None
     has_host_pose = False
     bot_pos = [0.0, 0.0, 0.0]
     bot_yaw = 0.0
     has_bot_pos = False
-    trail = []  # recent Host ground positions (x, y, z) so BotLuigi follows slopes naturally
+    trail = []  # ordered queue of grounded Host footprints (x, y, z) so BotLuigi follows terrain slopes!
     last_host_rx = 0.0
     last_hello = 0.0
     last_pose = 0.0
@@ -156,16 +158,23 @@ def main():
                     fields = struct.unpack_from(POSE_FMT, data, 0)
                     if pid == 1:
                         hx, hy, hz = fields[7], fields[8], fields[9]
+                        hanim = unpack_str(fields[14])
                         host_pos[0], host_pos[1], host_pos[2] = hx, hy, hz
                         has_host_pose = True
-                        if not trail or math.hypot(hx - trail[-1][0], hz - trail[-1][2]) >= 18.0:
-                            trail.append((hx, hy, hz))
-                            if len(trail) > 64:
-                                trail.pop(0)
+                        # Only record grounded footprints (ignore mid-air jumps/falls so BotLuigi never floats!)
+                        in_air = any(k in hanim for k in ("Jump", "Fall", "Dive", "Spin", "Fly", "HipDrop", "Throw"))
+                        y_stable = (prev_host_y is None) or (abs(hy - prev_host_y) < 14.0)
+                        prev_host_y = hy
                         if not has_bot_pos:
                             bot_pos[0], bot_pos[1], bot_pos[2] = hx + args.radius, hy, hz + 10.0
                             bot_yaw = math.atan2(hx - bot_pos[0], hz - bot_pos[2])
                             has_bot_pos = True
+                            trail.append((hx, hy, hz))
+                        elif not in_air and y_stable:
+                            if not trail or math.hypot(hx - trail[-1][0], hz - trail[-1][2]) >= 22.0 or abs(hy - trail[-1][1]) >= 10.0:
+                                trail.append((hx, hy, hz))
+                                if len(trail) > 160:
+                                    trail.pop(0)
 
                 elif ptype == PKT_PEER_INFO and len(data) >= struct.calcsize(PEER_INFO_FMT):
                     fields = struct.unpack_from(PEER_INFO_FMT, data, 0)
@@ -256,35 +265,65 @@ def main():
                     by = host_pos[1]
                     bz = host_pos[2] + 10.0
                     yaw = 0.0
-                    anim = "Wait"
+                    anim = args.test_anim if args.test_anim else "Wait"
                 else:
-                    # Pick target point ~radius behind Host along Host's real walked ground trail
-                    tx, ty, tz = host_pos[0] + args.radius, host_pos[1], host_pos[2] + 10.0
-                    if len(trail) >= 2:
-                        acc = 0.0
-                        for k in range(len(trail) - 1, 0, -1):
-                            seg = math.hypot(trail[k][0] - trail[k - 1][0], trail[k][2] - trail[k - 1][2])
-                            acc += seg
-                            if acc >= args.radius:
-                                tx, ty, tz = trail[k - 1]
+                    # Measure distance from BotLuigi to Host; follow grounded trail waypoint-by-waypoint
+                    dist_to_host = math.hypot(host_pos[0] - bot_pos[0], host_pos[2] - bot_pos[2])
+                    if dist_to_host > 2200.0 and trail:
+                        # Catch-up teleport to latest grounded point if Host warped/launched far away
+                        bot_pos[0], bot_pos[1], bot_pos[2] = trail[-1]
+                        trail = [trail[-1]]
+                        dist_to_host = math.hypot(host_pos[0] - bot_pos[0], host_pos[2] - bot_pos[2])
+
+                    # Pop trail points we've already stepped past while leaving ~radius spacing behind Host
+                    while len(trail) > 1:
+                        wx, wy, wz = trail[0]
+                        d_wp = math.hypot(wx - bot_pos[0], wz - bot_pos[2])
+                        if d_wp < 32.0:
+                            trail.pop(0)
+                        else:
+                            break
+
+                    if dist_to_host > args.radius + 15.0 and trail:
+                        # Advance smoothly along the real walked ground trail at Mario's true running speed (~840 u/s)
+                        speed = 42.0 if dist_to_host < 320.0 else min(78.0, 42.0 + (dist_to_host - 320.0) * 0.08)
+                        rem = speed
+                        while rem > 0.1 and trail:
+                            tx, ty, tz = trail[0]
+                            dx = tx - bot_pos[0]
+                            dy = ty - bot_pos[1]
+                            dz = tz - bot_pos[2]
+                            seg = math.hypot(dx, dz)
+                            if seg < 1e-3:
+                                bot_pos[1] = ty
+                                if len(trail) > 1:
+                                    trail.pop(0)
+                                    continue
                                 break
-
-                    dx = tx - bot_pos[0]
-                    dy = ty - bot_pos[1]
-                    dz = tz - bot_pos[2]
-                    horiz = math.hypot(dx, dz)
-
-                    if horiz > 18.0:
-                        # Jog smoothly toward the trail point on real terrain
-                        step = min(horiz, 15.0)
-                        bot_pos[0] += (dx / horiz) * step
-                        bot_pos[2] += (dz / horiz) * step
-                        bot_pos[1] += dy * min(1.0, step / max(horiz, 1.0))
-                        bot_yaw = math.atan2(dx, dz)
-                        anim = "Run"
+                            # Stop once we reach ~radius from Host
+                            if len(trail) == 1:
+                                stop_dist = max(0.0, dist_to_host - args.radius)
+                                step = min(rem, seg, stop_dist)
+                            else:
+                                step = min(rem, seg)
+                            if step <= 0.1:
+                                break
+                            frac = step / seg
+                            bot_pos[0] += dx * frac
+                            bot_pos[1] += dy * frac
+                            bot_pos[2] += dz * frac
+                            bot_yaw = math.atan2(dx, dz)
+                            rem -= step
+                            dist_to_host = math.hypot(host_pos[0] - bot_pos[0], host_pos[2] - bot_pos[2])
+                            if seg - step < 8.0 and len(trail) > 1:
+                                trail.pop(0)
+                            elif len(trail) == 1:
+                                break
+                        anim = "Dash" if speed > 52.0 else "Run"
                     else:
-                        # Settled on ground right near Host: face Host, wait, and periodically throw Cappy
-                        bot_pos[1] += (ty - bot_pos[1]) * 0.25
+                        # Settled right beside Host on ground: face Host, idle, and periodically throw Cappy
+                        if trail:
+                            bot_pos[1] += (trail[0][1] - bot_pos[1]) * 0.35
                         hdx = host_pos[0] - bot_pos[0]
                         hdz = host_pos[2] - bot_pos[2]
                         if math.hypot(hdx, hdz) > 1.0:
