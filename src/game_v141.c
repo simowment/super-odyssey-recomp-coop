@@ -51,6 +51,8 @@ static GuestFn fn_is_mcl_anim = NULL;
 static GuestFn fn_get_skl_anim_name = NULL;
 static GuestFn fn_hide_model = NULL;
 static GuestFn fn_show_model = NULL;
+static GuestFn fn_is_exist_shape = NULL;
+static GuestFn fn_set_shape_vis = NULL;
 static GuestFn fn_try_get_sub_actor = NULL;
 static GuestFn fn_al_set_nerve = NULL;
 static GuestFn fn_al_is_first_step = NULL;
@@ -84,6 +86,7 @@ typedef struct {
     uint64_t luigi_actor;
     bool using_luigi;
     bool is_alive;
+    bool wearing_cap;
     char last_anim[32];
     char cur_body[24];
     char cur_cap[24];
@@ -415,6 +418,33 @@ static void show_actor_model_safe(Cpu *c, uint64_t actor) {
     uint64_t mc = *(const uint64_t *)(uintptr_t)(mk + 0x10);
     if (!is_valid_ptr(mc)) return;
     call_guest(c, fn_show_model, actor, 0, 0, 0, 0, 0);
+}
+
+static void set_shape_vis_if_exist(Cpu *c, uint64_t sub, uint64_t name_addr, bool vis) {
+    if (!is_valid_ptr(sub) || !fn_is_exist_shape || !fn_set_shape_vis) return;
+    if (!is_valid_ptr(*(const uint64_t *)(uintptr_t)(sub + 0x88))) return;
+    if ((call_guest(c, fn_is_exist_shape, sub, name_addr, 0, 0, 0, 0) & 1ULL) != 0) {
+        call_guest(c, fn_set_shape_vis, sub, name_addr, vis ? 1ULL : 0ULL, 0, 0, 0);
+    }
+}
+
+static void apply_mario_cap_visibility(Cpu *c, uint64_t actor, bool wearing_cap) {
+    if (!is_valid_ptr(actor) || !fn_try_get_sub_actor) return;
+    uint64_t head = call_guest(c, fn_try_get_sub_actor, actor, SMO141_STR_SUB_HEAD, 0, 0, 0, 0);
+    uint64_t hair = call_guest(c, fn_try_get_sub_actor, actor, SMO141_STR_SUB_HAIR, 0, 0, 0, 0);
+    bool has_hair_sub = is_valid_ptr(hair);
+
+    if (is_valid_ptr(head)) {
+        // Exact PlayerModelChanger logic (0x3e9230 & 0x3e9280):
+        // hide capless fluffy "Hair" when wearing the cap so it never clips through the hat!
+        set_shape_vis_if_exist(c, head, SMO141_STR_SHAPE_CAP,      wearing_cap);
+        set_shape_vis_if_exist(c, head, SMO141_STR_SHAPE_CAP_HAIR, has_hair_sub ? false : wearing_cap);
+        set_shape_vis_if_exist(c, head, SMO141_STR_SHAPE_HAIR,     has_hair_sub ? false : !wearing_cap);
+    }
+    if (has_hair_sub) {
+        set_shape_vis_if_exist(c, hair, SMO141_STR_SHAPE_CAP_HAIR, wearing_cap);
+        set_shape_vis_if_exist(c, hair, SMO141_STR_SHAPE_HAIR,     !wearing_cap);
+    }
 }
 
 static void kill_all_sub_actors_rec(Cpu *c, uint64_t actor, int depth) {
@@ -930,14 +960,15 @@ static void sync_puppets_from_net(const char *local_stage) {
 
 static void revive_mario_parts(Cpu *c, uint64_t actor) {
     if (!is_valid_ptr(actor) || !fn_make_actor_alive || !fn_try_get_sub_actor) return;
-    static const uint64_t kSubNames[5] = {
+    static const uint64_t kSubNames[6] = {
         SMO141_STR_SUB_FACE,
         SMO141_STR_SUB_EYE,
         SMO141_STR_SUB_HEAD,
+        SMO141_STR_SUB_HAIR,
         SMO141_STR_SUB_HANDL,
         SMO141_STR_SUB_HANDR,
     };
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 6; k++) {
         uint64_t sub = call_guest(c, fn_try_get_sub_actor, actor, kSubNames[k], 0, 0, 0, 0);
         if (is_valid_ptr(sub)) {
             if (is_actor_dead(sub)) {
@@ -962,6 +993,7 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
         bool using_luigi = false;
         uint64_t cap_actor = 0;
         bool was_alive = false;
+        bool was_wearing_cap = true;
         bool cap_was_alive = false;
         char cur_body[24], cur_cap[24], last_anim[32];
 
@@ -970,6 +1002,7 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
         luigi_actor = g_puppets[i].luigi_actor;
         using_luigi = g_puppets[i].using_luigi;
         was_alive = g_puppets[i].is_alive;
+        was_wearing_cap = g_puppets[i].wearing_cap;
         cap_actor = g_puppets[i].cap_actor;
         cap_was_alive = g_puppets[i].cap_alive;
         strncpy(cur_body, g_puppets[i].cur_body, sizeof(cur_body) - 1); cur_body[sizeof(cur_body) - 1] = '\0';
@@ -1020,13 +1053,16 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
             if (show_mario) {
                 active_count++;
                 const char *anim = tgt.anim_name[0] ? tgt.anim_name : "Wait";
+                bool want_wearing_cap = !tgt.cap_active;
                 if (!was_alive && fn_make_actor_alive) {
                     write_actor_pose(actor, tgt.pos, tgt.quat);
                     call_guest(c, fn_make_actor_alive, actor, 0, 0, 0, 0, 0);
                     revive_mario_parts(c, actor);
                     start_mario_sub_actions(c, actor, anim);
+                    apply_mario_cap_visibility(c, actor, want_wearing_cap);
                     EnterCriticalSection(&g_state_cs);
                     g_puppets[i].is_alive = true;
+                    g_puppets[i].wearing_cap = want_wearing_cap;
                     strncpy(g_puppets[i].last_anim, anim, sizeof(g_puppets[i].last_anim) - 1);
                     LeaveCriticalSection(&g_state_cs);
                     coop_log("[puppet] slot %d alive @ (%.1f, %.1f, %.1f) anim='%s' costume='%s'",
@@ -1036,8 +1072,15 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
                     write_actor_pose(actor, tgt.pos, tgt.quat);
                     if (strcmp(last_anim, anim) != 0) {
                         start_mario_sub_actions(c, actor, anim);
+                        apply_mario_cap_visibility(c, actor, want_wearing_cap);
                         EnterCriticalSection(&g_state_cs);
                         strncpy(g_puppets[i].last_anim, anim, sizeof(g_puppets[i].last_anim) - 1);
+                        g_puppets[i].wearing_cap = want_wearing_cap;
+                        LeaveCriticalSection(&g_state_cs);
+                    } else if (was_wearing_cap != want_wearing_cap) {
+                        apply_mario_cap_visibility(c, actor, want_wearing_cap);
+                        EnterCriticalSection(&g_state_cs);
+                        g_puppets[i].wearing_cap = want_wearing_cap;
                         LeaveCriticalSection(&g_state_cs);
                     }
                 }
@@ -2003,6 +2046,8 @@ bool game_v141_init(const GameLibTables *tables) {
     fn_get_skl_anim_name      = hook_find_guest_fn(tables, "main", SMO141_GET_SKL_ANIM_NAME);
     fn_hide_model             = hook_find_guest_fn(tables, "main", SMO141_HIDE_MODEL);
     fn_show_model             = hook_find_guest_fn(tables, "main", SMO141_SHOW_MODEL);
+    fn_is_exist_shape         = hook_find_guest_fn(tables, "main", SMO141_IS_EXIST_SHAPE);
+    fn_set_shape_vis          = hook_find_guest_fn(tables, "main", SMO141_SET_SHAPE_VISIBLE);
     fn_try_get_sub_actor      = hook_find_guest_fn(tables, "main", SMO141_TRY_GET_SUB_ACTOR);
     fn_al_set_nerve           = hook_find_guest_fn(tables, "main", SMO141_AL_SET_NERVE);
     fn_al_is_first_step       = hook_find_guest_fn(tables, "main", SMO141_AL_IS_FIRST_STEP);
