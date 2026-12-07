@@ -447,8 +447,10 @@ static void draw_coop_overlay(void) {
             }
 
             if (fn_Separator) fn_Separator();
-            fn_Text("Players in Session (%d/5) | Moons Synced: %u | Flags: %u",
-                    ns.remote_count + 1, ns.synced_shines, ns.synced_checkpoints);
+            fn_Text("Players in Session (%d/5)", ns.remote_count + 1);
+            fn_Text("Synced: %u Moons | %u Switches | %u Enemies | %u Flags | %u Coins",
+                    ns.synced_shines, ns.synced_switches, ns.synced_actors_killed,
+                    ns.synced_checkpoints, ns.synced_coins);
             for (int i = 0; i < ns.remote_count; i++) {
                 const NetPeerView *p = &ns.peers[i];
                 if (fn_PushID) fn_PushID(200 + i);
@@ -461,6 +463,14 @@ static void draw_coop_overlay(void) {
                     if (ui_button("TP to Friend")) {
                         float dest[3] = { p->pos[0], p->pos[1] + 80.0f, p->pos[2] };
                         game_v141_request_teleport(dest);
+                    }
+                } else if (snap.in_stage && p->stage[0]) {
+                    if (fn_SameLine) fn_SameLine(0.0f, 8.0f);
+                    if (ui_button("Warp to Friend")) {
+                        game_v141_request_stage_warp(p->stage);
+                        char wmsg[128];
+                        snprintf(wmsg, sizeof(wmsg), "Warping to %s (%s)...", p->name, p->stage);
+                        set_feedback(wmsg);
                     }
                 }
                 if (fn_PopID) fn_PopID();
@@ -493,11 +503,13 @@ static void draw_coop_overlay(void) {
             if (upnp.attempted) {
                 fn_Text("UPnP: %s", upnp.status);
             }
-            fn_Text("Stage: %s | Anim: %s | Puppets: %d/%d | TX:%u RX:%u",
+            fn_Text("Stage: %s | Anim: %s | Puppets: %d/%d (Caps:%d) | TX:%u RX:%u",
                     snap.stage_name[0] ? snap.stage_name : "(none)",
                     snap.anim_name[0] ? snap.anim_name : "-",
-                    snap.puppets_active, snap.puppets_ready,
+                    snap.puppets_active, snap.puppets_ready, snap.cap_puppets_ready,
                     ns.tx_packets, ns.rx_packets);
+            fn_Text("World Tracked: %d enemies | %d bosses | %d switches",
+                    snap.tracked_enemies, snap.tracked_bosses, snap.tracked_switches);
             fn_Text("Pos: (%.1f, %.1f, %.1f)", snap.pos[0], snap.pos[1], snap.pos[2]);
             if (snap.in_stage) {
                 if (ui_button("Save Pos")) {

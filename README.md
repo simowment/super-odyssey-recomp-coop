@@ -8,7 +8,7 @@ Play with up to **5 players** using 1-click **Copy & Paste Invite Codes**, **6-c
 
 ## Quick Install (Average Users — No Compiling!)
 
-1. Download **`SuperOdysseyCoop-v0.2.0-windows-x64.zip`** from [**Releases**](https://github.com/simowment/super-odyssey-recomp-coop/releases/latest).
+1. Download **`SuperOdysseyCoop-v0.3.0-windows-x64.zip`** from [**Releases**](https://github.com/simowment/super-odyssey-recomp-coop/releases/latest).
 2. Extract the zip directly into your **`Super Odyssey PC Recomp`** folder (so `winmm.dll` sits next to `SuperOdysseyRecomp.exe`, and `mods/SkipCutscenes/exefs/1.4.1.pchtxt` is inside `mods/`).
 3. Launch `SuperOdysseyRecomp.exe` and press **`F2`** anytime to open the Co-op menu!
 
@@ -37,18 +37,20 @@ If your router blocks direct UDP or uses CGNAT (the `F2` menu will tell you `LAN
 ## Features
 
 ### Online Co-op (`winmm.dll`)
-- **Up to 5 Players (Host + 4 Remote 3D Mario Puppets):** Real in-engine 3D Mario actors (`PlayerFunction::initMarioModelActor`) with live animations, lighting, and shadows.
+- **Up to 5 Players (Host + 4 Remote 3D Mario & Thrown Cappy Puppets):** Real in-engine 3D Mario actors (`PlayerFunction::initMarioModelActor`) + pooled 3D `"MarioCap"` thrown Cappy puppets (`HackCap` model tracking) with live animations, lighting, and shadows.
 - **Zero-Typing 1-Click UX:**
   - Auto-saves your name (defaults to Windows username), Relay URL, and last session in `odyssey_coop.ini`.
   - **Auto-Copy** on Host + **1-Click Paste & Join** from Windows clipboard + **Rejoin Last** button.
   - **Smart Auto-Detect:** Paste a 6-char Room Code (`MARIO2`), a full room link (`wss://.../room/MARIO2`), a 10-char Direct Join Code (`XXXX-XXXX-XX`), or `IP:Port` — the mod automatically picks the right transport.
-- **Hybrid Networking:**
+- **Hybrid Networking (Protocol v2):**
   - **WebSocket Room Relay** (native Windows `winhttp.dll` over HTTPS/WSS port 443 — zero extra DLLs, passes every firewall/CGNAT). Includes both Cloudflare Durable Objects ([`relay/cloudflare/`](relay/cloudflare/worker.js)) and zero-dependency Node.js ([`relay/node/server.mjs`](relay/node/server.mjs)) relays.
   - **Direct UDP P2P** with automatic RFC 5389 **STUN** public IP discovery + NAT keepalive, automatic **UPnP** port mapping, and **LAN** broadcast discovery.
   - Smooth 20 Hz pose updates with 80 ms linear + quaternion slerp interpolation.
-- **Shared Co-op World Events (Reliable ACK/Resend Channel):**
-  - **Power Moons (`GameDataFunction::setGotShine`)** and **Checkpoints (`CheckpointFlag::exeGet`)** sync reliably across connected peers.
-  - **TP to Friend** button in `F2` menu for instant same-stage teleportation, plus Save/Load Position & Hop debug tools under **Advanced & Debug**.
+- **World State, Enemy, Boss & Progression Sync:**
+  - **World State (`al::StageSwitchDirector`):** P-Switches, bridges, doors, gates, platforms, and triggered stage switches sync live across peers, with automatic active-switch snapshot catch-up when a friend enters your stage.
+  - **Enemies & Bosses:** Placed combat enemies and bosses (`al::createPlacementActorFromFactory`) sync kills reliably across all peers. The Host streams 10 Hz authoritative poses for active bosses and nearby enemies, and boss damage/stun/defeat nerve transitions (`Damage`, `BlowDown`, `Dead`, `EndDemo`, `Break`, `Swoon`, `Stun`) sync bidirectionally.
+  - **Power Moons, Checkpoints & Coins:** Shared **Power Moons** (`setGotShine`), **Checkpoints** (`CheckpointFlag::exeGet`), **Yellow Coin pickups** (`addCoin`), and **Regional Purple Coins** (`addCoinCollect`).
+  - **Same-Stage TP & Cross-Stage Warp to Friend:** Click **`TP to Friend`** when in the same stage or **`Warp to Friend`** (`ChangeStageInfo` + `tryChangeNextStage`) when your friend is in another kingdom/sub-area!
 
 ### Cutscene Skip Mod (`mods/SkipCutscenes/exefs/1.4.1.pchtxt`)
 - Skips the slow opening sequence on a new save (Joy-Con splash timer, `FirstSequenceScene`, Bowser Airship intro, post-opening black hold, and Cap Kingdom wake-up demo) — drops you into playable Cap Kingdom in ~4 seconds.
@@ -105,7 +107,7 @@ odyssey-recomp-coop/
 │   ├── winmm_proxy.c / winmm.def     # Clean winmm.dll proxy loader & bootstrap thread
 │   ├── hook.h / hook.c               # Near-allocated x86-64 trampoline detour engine + gamelib resolver
 │   ├── guest_cpu.h                   # Recompiled ARM64 guest CPU register context & module tables
-│   ├── game_v141.h / game_v141.c     # SMO v1.4.1 hooks, 3D Mario puppet pool, Moon & Checkpoint sync
+│   ├── game_v141.h / game_v141.c     # SMO v1.4.1 hooks: Mario/Cappy puppets, switches, enemies/bosses, moons/coins, warp
 │   ├── net.h / net.c                 # Hybrid UDP + Relay star netcode, 80ms interpolation, reliable events
 │   ├── relay.h / relay.c             # Native Windows WinHTTP WebSocket client
 │   ├── stun.h / stun.c               # RFC 5389 STUN public IP & mapped port discovery

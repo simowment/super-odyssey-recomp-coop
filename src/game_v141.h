@@ -9,12 +9,23 @@
 #define SMO141_STAGE_SCENE_CONTROL    (SMO141_MAIN_BASE + 0x472af0ULL)
 #define SMO141_STAGE_SCENE_KILL       (SMO141_MAIN_BASE + 0x472ee0ULL)
 #define SMO141_PLAYER_INIT            (SMO141_MAIN_BASE + 0x3bdc20ULL)
+#define SMO141_HACK_CAP_INIT          (SMO141_MAIN_BASE + 0x39f810ULL)
 #define SMO141_SHINE_INIT             (SMO141_MAIN_BASE + 0x1b21e0ULL)
 #define SMO141_SHINE_EXE_GOT          (SMO141_MAIN_BASE + 0x1b7970ULL)
 #define SMO141_SET_GOT_SHINE          (SMO141_MAIN_BASE + 0x4d2c50ULL)
+#define SMO141_GET_GAME_DATA_HOLDER   (SMO141_MAIN_BASE + 0x4d2bb0ULL)
+#define SMO141_TRY_CHANGE_NEXT_STAGE  (SMO141_MAIN_BASE + 0x4d2c90ULL)
+#define SMO141_CHANGE_STAGE_INFO_CTOR (SMO141_MAIN_BASE + 0x21c040ULL)
+#define SMO141_ADD_COIN               (SMO141_MAIN_BASE + 0x4d4ee0ULL)
+#define SMO141_ADD_COIN_COLLECT       (SMO141_MAIN_BASE + 0x4d4d80ULL)
 #define SMO141_CHECKPOINT_INIT        (SMO141_MAIN_BASE + 0x21c8e0ULL)
 #define SMO141_CHECKPOINT_EXE_GET     (SMO141_MAIN_BASE + 0x21d020ULL)
 #define SMO141_CHECKPOINT_NRV_GET     (SMO141_MAIN_BASE + 0x122a668ULL)
+#define SMO141_SWITCH_ON              (SMO141_MAIN_BASE + 0x7a8550ULL)
+#define SMO141_SWITCH_OFF             (SMO141_MAIN_BASE + 0x7a8580ULL)
+#define SMO141_CREATE_PLACEMENT_ACTOR (SMO141_MAIN_BASE + 0x661320ULL)
+#define SMO141_BYAML_TRY_GET_STR      (SMO141_MAIN_BASE + 0x7b54c0ULL)
+#define SMO141_INIT_ACTOR_ARCHIVE     (SMO141_MAIN_BASE + 0x660990ULL)
 #define SMO141_AL_SET_NERVE           (SMO141_MAIN_BASE + 0x6c7b20ULL)
 #define SMO141_AL_IS_FIRST_STEP       (SMO141_MAIN_BASE + 0x6c7cc0ULL)
 #define SMO141_INIT_MARIO_MODEL_ACTOR (SMO141_MAIN_BASE + 0x3e6700ULL)
@@ -29,6 +40,11 @@
 #define SMO141_LIVE_ACTOR_MOVEMENT    (SMO141_MAIN_BASE + 0x67f550ULL)
 #define SMO141_LIVE_ACTOR_CALC_ANIM   (SMO141_MAIN_BASE + 0x67f700ULL)
 #define SMO141_STR_MARIO              (SMO141_MAIN_BASE + 0xe58ee7ULL)
+#define SMO141_STR_MARIO_CAP          (SMO141_MAIN_BASE + 0xe48de9ULL)
+#define SMO141_STR_DISPLAY            (SMO141_MAIN_BASE + 0xe512b9ULL)
+#define SMO141_STR_UNIT_CONFIG        (SMO141_MAIN_BASE + 0xe70946ULL)
+#define SMO141_STR_EMPTY              (SMO141_MAIN_BASE + 0xe8c6a9ULL)
+#define SMO141_SAFE_STRING_VT_GOT     (SMO141_MAIN_BASE + 0x1360750ULL)
 
 #define COOP_MAX_PUPPETS 4
 
@@ -44,6 +60,10 @@ typedef struct {
     uint64_t actor_init_info;
     int puppets_ready;
     int puppets_active;
+    int cap_puppets_ready;
+    int tracked_enemies;
+    int tracked_bosses;
+    int tracked_switches;
 } GameSnapshot;
 
 typedef struct {
@@ -51,9 +71,13 @@ typedef struct {
     float pos[3];
     float quat[4];
     char anim_name[32];
+    bool cap_active;
+    float cap_pos[3];
+    float cap_quat[4];
 } PuppetTarget;
 
 bool game_v141_init(const GameLibTables *tables);
 void game_v141_get_snapshot(GameSnapshot *out);
 void game_v141_set_puppet(int slot, const PuppetTarget *target);
 void game_v141_request_teleport(const float pos[3]);
+void game_v141_request_stage_warp(const char *stage_name);
