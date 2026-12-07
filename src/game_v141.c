@@ -271,6 +271,22 @@ static void sync_puppets_from_net(const char *local_stage) {
     }
 }
 
+static void sync_puppet_sub_actors(uint64_t actor, const float pos[3], const float quat[4]) {
+    if (!is_valid_ptr(actor)) return;
+    uint64_t keeper = *(const uint64_t *)(uintptr_t)(actor + 0xe8);
+    if (!is_valid_ptr(keeper)) return;
+    int32_t count = *(const int32_t *)(uintptr_t)(keeper + 0x0c);
+    uint64_t arr = *(const uint64_t *)(uintptr_t)(keeper + 0x10);
+    if (count <= 0 || count > 32 || !is_valid_ptr(arr)) return;
+    for (int k = 0; k < count; k++) {
+        uint64_t info = *(const uint64_t *)(uintptr_t)(arr + (uint64_t)k * 8ULL);
+        if (!is_valid_ptr(info)) continue;
+        uint64_t sub = *(const uint64_t *)(uintptr_t)(info);
+        if (!is_valid_ptr(sub)) continue;
+        write_actor_pose(sub, pos, quat);
+    }
+}
+
 static void update_puppets(Cpu *c, const float local_pos[3], const float local_quat[4], const char *local_anim) {
     int active_count = 0;
 
@@ -326,6 +342,7 @@ static void update_puppets(Cpu *c, const float local_pos[3], const float local_q
             if (fn_live_actor_calc_anim) {
                 call_guest(c, fn_live_actor_calc_anim, actor, 0, 0, 0, 0, 0);
             }
+            sync_puppet_sub_actors(actor, tgt.pos, tgt.quat);
         } else if (was_alive && fn_make_actor_dead) {
             call_guest(c, fn_make_actor_dead, actor, 0, 0, 0, 0, 0);
             EnterCriticalSection(&g_state_cs);
