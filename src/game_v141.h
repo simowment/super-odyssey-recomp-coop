@@ -25,16 +25,30 @@
 #define SMO141_LIVE_ACTOR_CALC_ANIM   (SMO141_MAIN_BASE + 0x67f700ULL)
 #define SMO141_STR_MARIO              (SMO141_MAIN_BASE + 0xe58ee7ULL)
 
+#define COOP_MAX_PUPPETS 4
+
 typedef struct {
     bool in_stage;
     char stage_name[64];
+    char anim_name[32];
     float pos[3];
     float quat[4];
     uint64_t ticks;
     uint64_t stage_scene;
     uint64_t player_actor;
     uint64_t actor_init_info;
+    int puppets_ready;
+    int puppets_active;
 } GameSnapshot;
+
+typedef struct {
+    bool active;
+    float pos[3];
+    float quat[4];
+    char anim_name[32];
+} PuppetTarget;
 
 bool game_v141_init(const GameLibTables *tables);
 void game_v141_get_snapshot(GameSnapshot *out);
+void game_v141_set_puppet(int slot, const PuppetTarget *target);
+void game_v141_request_teleport(const float pos[3]);

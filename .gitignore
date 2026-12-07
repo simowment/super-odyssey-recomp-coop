@@ -12,12 +12,12 @@ build/
 *.ini
 
 # Never commit Nintendo game files, saves, or caches
-extracted/
-romfs/
-exefs/
-save/
-cache/
-backups/
+/extracted/
+/romfs/
+/exefs/
+/save/
+/cache/
+/backups/
 *.nsp
 *.xci
 *.nca

@@ -1,0 +1,46 @@
+@nsobid-B424BE150A8E7D78701CBE7A439D9EBF
+@flag offset_shift 0x100
+
+// Super Mario Odyssey v1.4.1 — Skip Opening & Instant Cutscene Skip
+// Built for Super Odyssey PC Recomp 1.3.1 (main build b424be150a8e7d78701cbe7a439d9ebf)
+
+@enabled
+// 1. Speedboot + Auto-skip the Joy-Con splash, Bowser Airship opening cutscene (DemoOpeningStage),
+//    and Cap Kingdom wake-up cutscene on New Game / fresh boot
+// HakoniwaStateBootLoadData (0x4b745c): mov w1, #1 (remove 540-frame / 9s Joy-Con splash min wait)
+004B745C 21008052
+// HakoniwaStateDemoOpening::exeBoot (0x4b8e88): mov w1, #1 (remove 540-frame / 9s Joy-Con splash min wait)
+004B8E88 21008052
+// HakoniwaStateDemoOpening::exeFirstSequence (0x4b8f54): b 0x4b8f64 (immediately exit FirstSequenceScene)
+004B8F54 04000014
+// HakoniwaStateDemoOpening::exeDestroyFirstSequence (0x4b8fcc): mov w2, #1 (1-frame fade instead of 150)
+004B8FCC 22008052
+// HakoniwaStateDemoOpening::exeLoad (0x4b9030): b HakoniwaStateDemoOpening::kill (0x123a0)
+004B9030 DC64ED17
+// HakoniwaSequence::exeLoadStage (0x4b5630): nop (skip 210-frame post-opening black hold)
+004B5630 1F2003D5
+// OpeningStageStartDemo::init (0x0c6e30): nop (skip Cap Kingdom wake-up demo, send Cappy to NrvRunAway)
+000C6E30 1F2003D5
+
+// 2. StageScene cutscenes: show [+] Skip prompt immediately, skip on frame 1 with 1 press, no Yes/No popup
+// StageSceneStateSkipDemo::updatePlayGuide (0x49ba20): b 0x49ba48 (skip isFirstDemo hide)
+0049BA20 0A000014
+// StageSceneStateSkipDemo::tryStartSkipDemo (0x49bad8): nop (don't wait for prompt appear anim)
+0049BAD8 1F2003D5
+// StageSceneStateSkipDemo::tryStartSkipDemo (0x49bb20): b 0x49bb90 (skip confirm dialog, instant NrvSkip)
+0049BB20 1C000014
+
+// 3. DemoScene / DemoChangeWorldScene cutscenes (Odyssey flights, world events, ending):
+//    allow skipping all DemoScenes on frame 1 with 1 press, no Yes/No popup
+// DemoSceneStateSkipDemo::tryStartSkipDemo (0x449254): nop (don't wait for prompt appear anim)
+00449254 1F2003D5
+// DemoSceneStateSkipDemo::tryStartSkipDemo (0x449274): b 0x4492bc (skip confirm dialog)
+00449274 12000014
+// DemoSceneStateSkipDemo::tryStartSkipDemo (0x449300): nop (allow skipping non-skippable DemoScenes)
+00449300 1F2003D5
+// DemoSceneStateSkipDemo::tryStartSkipDemo (0x44930c): nop (don't wait for prompt appear anim)
+0044930C 1F2003D5
+// DemoSceneStateSkipDemo::tryStartSkipDemo (0x44932c): b 0x449374 (skip confirm dialog)
+0044932C 12000014
+
+@stop
